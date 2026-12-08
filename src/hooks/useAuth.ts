@@ -9,7 +9,7 @@
 
 import { useState, useEffect, useCallback } from "react";
 import type { Session, User } from "@supabase/supabase-js";
-import { supabase, isSupabaseConfigured } from "../lib/supabase";
+import { supabase, isSupabaseConfigured, startedInPasswordRecovery } from "../lib/supabase";
 
 export interface UseAuthResult {
   session: Session | null;
@@ -19,11 +19,16 @@ export interface UseAuthResult {
   signIn: (email: string, password: string) => Promise<{ error: Error | null }>;
   signUp: (email: string, password: string) => Promise<{ error: Error | null; needsConfirmation: boolean }>;
   signOut: () => Promise<void>;
+  /** True while the user arrived from a password-reset email and must pick a new password. */
+  recovering: boolean;
+  sendPasswordReset: (email: string) => Promise<{ error: Error | null }>;
+  updatePassword: (password: string) => Promise<{ error: Error | null }>;
 }
 
 export function useAuth(): UseAuthResult {
   const [session, setSession] = useState<Session | null>(null);
   const [loading, setLoading] = useState(true);
+  const [recovering, setRecovering] = useState(startedInPasswordRecovery);
 
   useEffect(() => {
     if (!supabase) {
@@ -47,6 +52,7 @@ export function useAuth(): UseAuthResult {
     const { data: { subscription } } = supabase.auth.onAuthStateChange((event, newSession) => {
       if (!mounted) return;
       setSession(newSession);
+      if (event === "PASSWORD_RECOVERY") setRecovering(true);
       // CRITICAL: when Supabase refreshes the token (~hourly) or signs in,
       // hand the fresh token to the Realtime socket. Without this the
       // websocket keeps using the expired JWT and reconnect-loops forever.
@@ -84,6 +90,21 @@ export function useAuth(): UseAuthResult {
     await supabase.auth.signOut();
   }, []);
 
+  const sendPasswordReset = useCallback(async (email: string) => {
+    if (!supabase) return { error: new Error("Supabase no está configurado") };
+    const { error } = await supabase.auth.resetPasswordForEmail(email.trim(), {
+      redirectTo: window.location.origin,
+    });
+    return { error: error as Error | null };
+  }, []);
+
+  const updatePassword = useCallback(async (password: string) => {
+    if (!supabase) return { error: new Error("Supabase no está configurado") };
+    const { error } = await supabase.auth.updateUser({ password });
+    if (!error) setRecovering(false);
+    return { error: error as Error | null };
+  }, []);
+
   return {
     session,
     user: session?.user || null,
@@ -92,5 +113,8 @@ export function useAuth(): UseAuthResult {
     signIn,
     signUp,
     signOut,
+    recovering,
+    sendPasswordReset,
+    updatePassword,
   };
 }
