@@ -19,6 +19,17 @@ export const isSupabaseConfigured = !!(url && anonKey);
 export const startedInPasswordRecovery =
   typeof window !== "undefined" && /type=recovery/.test(window.location.hash);
 
+// Every Supabase HTTP call gets a hard timeout. When Supabase/Cloudflare
+// misbehaves (e.g. intermittent 526s or a stalled connection) a request with
+// no timeout can hang forever and leave the app stuck on its loading spinner.
+const REQUEST_TIMEOUT_MS = 15000;
+const fetchWithTimeout: typeof fetch = (input, init) => {
+  if (init?.signal || typeof AbortSignal === "undefined" || typeof AbortSignal.timeout !== "function") {
+    return fetch(input, init);
+  }
+  return fetch(input, { ...init, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+};
+
 export const supabase: SupabaseClient | null = isSupabaseConfigured
   ? createClient(url, anonKey, {
       auth: {
@@ -26,5 +37,28 @@ export const supabase: SupabaseClient | null = isSupabaseConfigured
         autoRefreshToken: true,
         detectSessionInUrl: true,
       },
+      global: { fetch: fetchWithTimeout },
     })
   : null;
+
+/**
+ * The session supabase-js persisted in localStorage, read directly without any
+ * network call. Used as a fallback when Supabase is slow/unreachable on startup,
+ * so a signed-in user still gets into the app (with their locally cached data)
+ * instead of an endless spinner.
+ */
+export function readCachedSession(): any | null {
+  if (!supabase) return null;
+  try {
+    const key: string =
+      (supabase.auth as any).storageKey ||
+      `sb-${new URL(url).hostname.split(".")[0]}-auth-token`;
+    const raw = localStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    const session = parsed?.currentSession ?? parsed;
+    return session?.user && session?.access_token ? session : null;
+  } catch {
+    return null;
+  }
+}

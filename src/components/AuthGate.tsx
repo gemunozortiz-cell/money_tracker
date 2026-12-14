@@ -50,6 +50,8 @@ export function AuthGate({ children }: AuthGateProps) {
       /New password should be different/i.test(msg) ? "La nueva contraseña debe ser distinta a la anterior." :
       /rate limit|only request this after|security purposes/i.test(msg) ? "Demasiados intentos. Espera unos minutos y vuelve a intentarlo." :
       /session.+missing|expired|invalid.+token/i.test(msg) ? "El enlace expiró o ya se usó. Pide uno nuevo desde \"¿Olvidaste tu contraseña?\"." :
+      /failed to fetch|network|timeout|timed out|aborted|load failed|unexpected token|^\{\}$/i.test(msg) || (e?.status >= 500)
+        ? "No se pudo conectar con el servidor. Revisa tu internet o intenta de nuevo en unos minutos." :
       msg
     );
   };

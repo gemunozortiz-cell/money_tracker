@@ -9,7 +9,11 @@
 
 import { useState, useEffect, useCallback } from "react";
 import type { Session, User } from "@supabase/supabase-js";
-import { supabase, isSupabaseConfigured, startedInPasswordRecovery } from "../lib/supabase";
+import { supabase, isSupabaseConfigured, startedInPasswordRecovery, readCachedSession } from "../lib/supabase";
+
+// How long to wait for Supabase to confirm the session on startup before
+// falling back to the session cached on this device.
+const STARTUP_AUTH_TIMEOUT_MS = 6000;
 
 export interface UseAuthResult {
   session: Session | null;
@@ -37,16 +41,40 @@ export function useAuth(): UseAuthResult {
     }
 
     let mounted = true;
+    let settled = false;
 
-    supabase.auth.getSession().then(({ data }) => {
+    // If Supabase doesn't answer in time (outage, stalled refresh, iOS lock),
+    // don't spin forever: open the app with the session cached on this device.
+    // getSession / onAuthStateChange will still correct it once Supabase replies.
+    const fallbackTimer = setTimeout(() => {
+      if (!mounted || settled) return;
+      const cached = readCachedSession();
+      console.warn("Supabase tardó en responder; usando la sesión guardada en este dispositivo.");
+      if (cached) setSession(cached as Session);
+      setLoading(false);
+    }, STARTUP_AUTH_TIMEOUT_MS);
+
+    supabase.auth.getSession().then(({ data, error }) => {
+      settled = true;
+      clearTimeout(fallbackTimer);
       if (!mounted) return;
-      setSession(data.session);
+      // A network/server error while refreshing (e.g. Supabase returning 5xx)
+      // is not a sign-out: keep the cached session instead of kicking the
+      // user back to the login screen. A real sign-out returns no error.
+      const cached = !data.session && error ? readCachedSession() : null;
+      setSession(data.session ?? (cached as Session | null));
       setLoading(false);
       // Seed the Realtime socket with the current access token so its JWT
       // doesn't go stale and loop on CHANNEL_ERROR.
       if (data.session?.access_token) {
         try { supabase!.realtime.setAuth(data.session.access_token); } catch {}
       }
+    }).catch(() => {
+      settled = true;
+      clearTimeout(fallbackTimer);
+      if (!mounted) return;
+      setSession(readCachedSession() as Session | null);
+      setLoading(false);
     });
 
     const { data: { subscription } } = supabase.auth.onAuthStateChange((event, newSession) => {
@@ -63,6 +91,7 @@ export function useAuth(): UseAuthResult {
 
     return () => {
       mounted = false;
+      clearTimeout(fallbackTimer);
       subscription.unsubscribe();
     };
   }, []);
