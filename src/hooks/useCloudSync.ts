@@ -13,8 +13,17 @@
 import { useState, useEffect, useRef, type Dispatch, type SetStateAction } from "react";
 import { supabase } from "../lib/supabase";
 import { INITIAL_STATE, PORTFOLIO_STORAGE_KEY, type PortfolioState } from "../lib/portfolioState";
+import { mergeLocalAdditions } from "../lib/mergePortfolio";
 
-export type SyncStatus = "offline" | "loading" | "syncing" | "synced" | "error";
+/**
+ * offline  – not signed in (device-only mode)
+ * loading  – first read of the cloud copy in progress
+ * retrying – the first read failed; working on the device copy, retrying (nothing is uploaded)
+ * syncing  – saving a change to the cloud
+ * synced   – cloud and device agree
+ * error    – a save failed (the change stays on the device)
+ */
+export type SyncStatus = "offline" | "loading" | "retrying" | "syncing" | "synced" | "error";
 
 export function useCloudSync(
   userId: string | null,
@@ -35,20 +44,38 @@ export function useCloudSync(
   // appears then vanishes" class of bug.
   const lastUpdatedAtRef = useRef<number>(0);
 
-  // (1) On sign-in / sign-out: refresh the cloud snapshot
+  // Latest local state, readable from async callbacks without re-subscribing.
+  const stateRef = useRef(state);
+  stateRef.current = state;
+
+  // (1) On sign-in: read the cloud snapshot.
+  // SAFETY RULE: nothing is ever written to the cloud until this read has
+  // succeeded at least once. If it fails (Supabase down, timeout, no signal),
+  // the app keeps working on the device copy and retries with backoff, on
+  // reconnect and when the app comes back to the foreground. Things captured
+  // meanwhile are merged into the cloud copy (never the other way around).
   useEffect(() => {
+    hasLoadedFromCloudRef.current = false;
     if (!userId || !supabase) {
       setSyncStatus("offline");
-      hasLoadedFromCloudRef.current = false;
       return;
     }
 
     setSyncStatus("loading");
     let cancelled = false;
+    let inFlight = false;
+    let attempt = 0;
+    let retryTimer: number | undefined;
+    // What this device had when it last agreed with the cloud (its cache at sign-in).
+    const base: PortfolioState = stateRef.current;
 
-    (async () => {
+    const tryLoad = async () => {
+      if (cancelled || inFlight || hasLoadedFromCloudRef.current) return;
+      inFlight = true;
+      attempt++;
+      window.clearTimeout(retryTimer);
       try {
-        const { data, error } = await supabase
+        const { data, error } = await supabase!
           .from("portfolios")
           .select("state, updated_at")
           .eq("user_id", userId)
@@ -58,15 +85,21 @@ export function useCloudSync(
         if (error) throw error;
 
         if (data?.state && Object.keys(data.state).length > 0) {
-          // Cloud has a saved portfolio → it wins (e.g. user signed in on a fresh device)
-          setState(prev => ({ ...INITIAL_STATE, ...data.state, currentDateOffsetDays: prev.currentDateOffsetDays }));
+          // Cloud has a saved portfolio → it wins, keeping anything ADDED on
+          // this device since sign-in (e.g. captured while the cloud was down).
+          const cloud: PortfolioState = { ...INITIAL_STATE, ...data.state };
+          setState(prev => {
+            const { state: merged, keptLocalAdditions, droppedLocalEdits } = mergeLocalAdditions(base, prev, cloud);
+            if (keptLocalAdditions || droppedLocalEdits) {
+              console.warn(`[Sync] Fusión con la nube: ${keptLocalAdditions} agregado(s) en este dispositivo se conservan; ${droppedLocalEdits} edición(es) local(es) descartadas.`);
+            }
+            return { ...merged, currentDateOffsetDays: prev.currentDateOffsetDays };
+          });
         } else {
           // Cloud is empty → push whatever we have locally up (first-time setup)
-          const localRaw = localStorage.getItem(PORTFOLIO_STORAGE_KEY);
-          const localState = localRaw ? JSON.parse(localRaw) : INITIAL_STATE;
-          const { error: upsertErr } = await supabase.from("portfolios").upsert({
+          const { error: upsertErr } = await supabase!.from("portfolios").upsert({
             user_id: userId,
-            state: localState
+            state: stateRef.current
           });
           if (upsertErr) throw upsertErr;
         }
@@ -77,15 +110,31 @@ export function useCloudSync(
         setLastSyncedAt(new Date());
       } catch (e: any) {
         if (cancelled) return;
-        console.error("Supabase initial load failed:", e?.message || e);
-        setSyncStatus("error");
-        // Still allow the app to work in offline mode after a delay
-        hasLoadedFromCloudRef.current = true;
+        // Exponential backoff: 2s, 4s, 8s, 16s, then every 30s.
+        const delay = Math.min(30000, 2000 * 2 ** (attempt - 1));
+        console.error(`Supabase initial load failed (intento ${attempt}, reintento en ${delay / 1000}s):`, e?.message || e);
+        setSyncStatus("retrying");
+        retryTimer = window.setTimeout(tryLoad, delay);
+      } finally {
+        inFlight = false;
       }
-    })();
+    };
+
+    const retryNow = () => {
+      if (!cancelled && !hasLoadedFromCloudRef.current) void tryLoad();
+    };
+    const onVisible = () => {
+      if (document.visibilityState === "visible") retryNow();
+    };
+    window.addEventListener("online", retryNow);
+    document.addEventListener("visibilitychange", onVisible);
+    void tryLoad();
 
     return () => {
       cancelled = true;
+      window.clearTimeout(retryTimer);
+      window.removeEventListener("online", retryNow);
+      document.removeEventListener("visibilitychange", onVisible);
     };
   }, [userId]);
 
@@ -109,6 +158,12 @@ export function useCloudSync(
           const incoming = payload?.new?.state;
           if (!incoming) {
             console.log("[Realtime] No state in payload, ignoring");
+            return;
+          }
+          // Until the initial read succeeds, the merge in (1) owns reconciliation:
+          // applying a push here would silently drop things captured offline.
+          if (!hasLoadedFromCloudRef.current) {
+            console.log("[Realtime] Initial cloud read pending, ignoring push");
             return;
           }
           // Ignore stale pushes (delayed echoes or a device that was behind):
@@ -198,6 +253,8 @@ export function useCloudSync(
     if (!userId || !supabase) return;
     const handler = () => {
       if (!cloudWriteTimerRef.current) return;
+      // Same safety rule as (1): never upload before the cloud copy was read.
+      if (!hasLoadedFromCloudRef.current) return;
       window.clearTimeout(cloudWriteTimerRef.current);
       cloudWriteTimerRef.current = null;
       try {

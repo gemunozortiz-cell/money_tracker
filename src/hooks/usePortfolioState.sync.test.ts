@@ -163,12 +163,90 @@ describe("usePortfolioState · carga inicial desde la nube", () => {
     expect(fake.db.upserts[0].state.instruments.map((i: any) => i.id)).toEqual(["local"]);
   });
 
-  it("CURRENT BEHAVIOUR (ticket 03 lo cambiará): si la carga falla, un cambio posterior SÍ se sube a la nube", async () => {
+  it("ticket 03: si la carga falla, NADA se sube a la nube (ni cambios, ni al ocultar la app)", async () => {
+    fake.db.failSelect = true;
+    fake.db.row = { state: baseState({ instruments: [inst("nube")] }), updated_at: "2026-01-01T00:00:00Z" };
+    localStorage.setItem("sb-test-auth-token", JSON.stringify({ access_token: "tok-123" }));
+    const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 201 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const { result } = renderHook(() => usePortfolioState(USER));
+    await waitFor(() => expect(result.current.syncStatus).toBe("retrying"));
+    act(() => result.current.addInstrument("Caja", 10, 500));
+    act(() => {
+      window.dispatchEvent(new Event("pagehide"));
+    });
+    await sleep(400);
+    expect(fake.db.upserts).toHaveLength(0);
+    expect(fetchMock).not.toHaveBeenCalled();
+    // ...but the change is kept on the device
+    expect(JSON.parse(localStorage.getItem(KEY)!).instruments).toHaveLength(1);
+  });
+
+  it("ticket 03: al reconectar, lee la nube y conserva lo capturado sin conexión (fusión)", async () => {
+    fake.db.failSelect = true;
+    fake.db.row = { state: baseState({ instruments: [inst("nube")] }), updated_at: "2026-01-01T00:00:00Z" };
+    localStorage.setItem(KEY, JSON.stringify(baseState({ instruments: [inst("viejo-local")] })));
+    const { result } = renderHook(() => usePortfolioState(USER));
+    await waitFor(() => expect(result.current.syncStatus).toBe("retrying"));
+    act(() => result.current.addInstrument("Capturada sin red", 10, 500));
+
+    fake.db.failSelect = false;
+    act(() => {
+      window.dispatchEvent(new Event("online"));
+    });
+    await waitFor(() => expect(result.current.syncStatus).toBe("synced"));
+    const names = result.current.state.instruments.map(i => i.name);
+    // cloud wins over the stale cache ("viejo-local" is gone), the offline capture survives
+    expect(names).toEqual(["nube", "Capturada sin red"]);
+    await waitFor(() => expect(fake.db.upserts.length).toBeGreaterThan(0));
+    expect(fake.db.upserts.at(-1).state.instruments.map((i: any) => i.name)).toEqual(["nube", "Capturada sin red"]);
+  });
+
+  it("ticket 03: dispositivo vacío + falla de Supabase nunca vacía la nube", async () => {
+    fake.db.failSelect = true;
+    fake.db.row = { state: baseState({ instruments: [inst("nube")] }), updated_at: "2026-01-01T00:00:00Z" };
+    const { result } = renderHook(() => usePortfolioState(USER));
+    await waitFor(() => expect(result.current.syncStatus).toBe("retrying"));
+    act(() => result.current.setUserProfile({ skipped: true } as any)); // e.g. onboarding on a fresh device
+    await sleep(300);
+    expect(fake.db.upserts).toHaveLength(0);
+    fake.db.failSelect = false;
+    act(() => {
+      window.dispatchEvent(new Event("online"));
+    });
+    await waitFor(() => expect(result.current.syncStatus).toBe("synced"));
+    expect(result.current.state.instruments.map(i => i.id)).toEqual(["nube"]);
+    expect(fake.db.row!.state.instruments.map((i: any) => i.id)).toEqual(["nube"]);
+  });
+
+  it("ticket 03: reintenta solo con espera creciente", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      fake.db.failSelect = true;
+      const { result } = renderHook(() => usePortfolioState(USER));
+      await waitFor(() => expect(result.current.syncStatus).toBe("retrying"));
+      fake.db.failSelect = false;
+      fake.db.row = { state: baseState({ instruments: [inst("nube")] }), updated_at: "2026-01-01T00:00:00Z" };
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2100); // first retry after 2 s
+      });
+      await waitFor(() => expect(result.current.syncStatus).toBe("synced"));
+      expect(result.current.state.instruments.map(i => i.id)).toEqual(["nube"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("ticket 03: un cambio remoto que llega antes de la primera lectura se ignora (la fusión manda)", async () => {
     fake.db.failSelect = true;
     const { result } = renderHook(() => usePortfolioState(USER));
-    await waitFor(() => expect(result.current.syncStatus).toBe("error"));
-    act(() => result.current.addInstrument("Caja", 10, 500));
-    await waitFor(() => expect(fake.db.upserts.length).toBeGreaterThan(0));
+    await waitFor(() => expect(result.current.syncStatus).toBe("retrying"));
+    act(() => result.current.addInstrument("Capturada sin red", 10, 500));
+    act(() =>
+      fake.push({ eventType: "UPDATE", new: { state: baseState({ instruments: [inst("remoto")] }), updated_at: "2030-01-01T00:00:00Z" } }),
+    );
+    await sleep(100);
+    expect(result.current.state.instruments.map(i => i.name)).toEqual(["Capturada sin red"]);
   });
 });
 

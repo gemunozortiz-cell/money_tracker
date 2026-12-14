@@ -483,12 +483,19 @@ export default function App() {
                   syncStatus === "synced" ? `Sincronizado${lastSyncedAt ? " · " + lastSyncedAt.toLocaleTimeString("es-MX", { hour: "2-digit", minute: "2-digit" }) : ""}` :
                   syncStatus === "syncing" ? "Guardando en la nube..." :
                   syncStatus === "loading" ? "Cargando desde la nube..." :
+                  syncStatus === "retrying" ? "Sin conexión con la nube, reintentando… Lo que registres se guarda en este dispositivo y se sube al reconectar." :
                   syncStatus === "error" ? "Error de sincronización" :
                   "Modo local"
                 }
               >
                 {syncStatus === "synced" && <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />}
                 {(syncStatus === "syncing" || syncStatus === "loading") && <Spinner className="w-3.5 h-3.5 text-indigo-400 animate-spin" />}
+                {syncStatus === "retrying" && (
+                  <>
+                    <CloudOff className="w-3.5 h-3.5 text-amber-400" />
+                    <span className="text-amber-300">Reintentando…</span>
+                  </>
+                )}
                 {syncStatus === "error" && <AlertCircle className="w-3.5 h-3.5 text-rose-400" />}
                 {syncStatus === "offline" && <CloudOff className="w-3.5 h-3.5 text-slate-500" />}
               </span>
