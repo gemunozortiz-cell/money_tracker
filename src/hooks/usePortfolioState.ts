@@ -20,10 +20,21 @@ function parseLocalDate(yyyymmdd: string): Date {
   return new Date(y, (m || 1) - 1, d || 1);
 }
 
-export function usePortfolioState(userId: string | null = null) {
+/**
+ * @param userId account id; `null` = local-only mode (no accounts);
+ *               `undefined` = account not known yet (nothing is read or written).
+ */
+export function usePortfolioState(userId: string | null | undefined) {
   // `persisted` is what gets saved and synced. `state` is what the app sees:
   // the same portfolio priced with live (device-only) market prices.
-  const [persisted, setState] = useState<PortfolioState>(loadCachedPortfolioState);
+  const [persisted, setState] = useState<PortfolioState>(() => loadCachedPortfolioState(userId));
+  // Each account has its own device copy: if the account changes, switch copies
+  // right away (never show or upload one account's data under another).
+  const [copyOwner, setCopyOwner] = useState(userId);
+  if (copyOwner !== userId) {
+    setCopyOwner(userId);
+    setState(loadCachedPortfolioState(userId));
+  }
   const [livePrices, setLivePrices] = useState<LivePrices>(loadLivePrices);
   const state = useMemo(() => applyLivePrices(persisted, livePrices), [persisted, livePrices]);
 

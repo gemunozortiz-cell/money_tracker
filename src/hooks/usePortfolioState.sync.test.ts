@@ -119,8 +119,10 @@ vi.mock("../lib/supabase", () => ({
 
 import { usePortfolioState } from "./usePortfolioState";
 
-const KEY = "portfolio_state_v3";
+const KEY = "portfolio_state_v3"; // local-only mode (and the old shared copy)
 const USER = "user-1";
+const UKEY = `portfolio_state_v3:${USER}`; // this account's device copy
+const BKEY = `portfolio_sync_base_v1:${USER}`;
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
 const baseState = (over: Record<string, any> = {}) => ({
@@ -183,7 +185,7 @@ describe("usePortfolioState · arranque y caché local", () => {
 
 describe("usePortfolioState · carga inicial desde la nube", () => {
   it("si la nube tiene datos, gana la nube (conservando la máquina del tiempo local)", async () => {
-    localStorage.setItem(KEY, JSON.stringify(baseState({ instruments: [inst("local")], currentDateOffsetDays: 5 })));
+    localStorage.setItem(UKEY, JSON.stringify(baseState({ instruments: [inst("local")], currentDateOffsetDays: 5 })));
     fake.db.row = { state: baseState({ instruments: [inst("nube")] }), updated_at: "2026-01-01T00:00:00Z" };
     const { result } = renderHook(() => usePortfolioState(USER));
     await waitFor(() => expect(result.current.syncStatus).toBe("synced"));
@@ -192,7 +194,7 @@ describe("usePortfolioState · carga inicial desde la nube", () => {
   });
 
   it("si la nube está vacía, sube lo que hay en el dispositivo", async () => {
-    localStorage.setItem(KEY, JSON.stringify(baseState({ instruments: [inst("local")] })));
+    localStorage.setItem(UKEY, JSON.stringify(baseState({ instruments: [inst("local")] })));
     const { result } = renderHook(() => usePortfolioState(USER));
     await waitFor(() => expect(fake.db.upserts).toHaveLength(1));
     await waitFor(() => expect(result.current.syncStatus).toBe("synced"));
@@ -216,13 +218,13 @@ describe("usePortfolioState · carga inicial desde la nube", () => {
     expect(fake.db.upserts).toHaveLength(0);
     expect(fetchMock).not.toHaveBeenCalled();
     // ...but the change is kept on the device
-    expect(JSON.parse(localStorage.getItem(KEY)!).instruments).toHaveLength(1);
+    expect(JSON.parse(localStorage.getItem(UKEY)!).instruments).toHaveLength(1);
   });
 
   it("ticket 03: al reconectar, lee la nube y conserva lo capturado sin conexión (fusión)", async () => {
     fake.db.failSelect = true;
     fake.db.row = { state: baseState({ instruments: [inst("nube")] }), updated_at: "2026-01-01T00:00:00Z" };
-    localStorage.setItem(KEY, JSON.stringify(baseState({ instruments: [inst("viejo-local")] })));
+    localStorage.setItem(UKEY, JSON.stringify(baseState({ instruments: [inst("viejo-local")] })));
     const { result } = renderHook(() => usePortfolioState(USER));
     await waitFor(() => expect(result.current.syncStatus).toBe("retrying"));
     act(() => result.current.addInstrument("Capturada sin red", 10, 500));
@@ -395,7 +397,7 @@ describe("usePortfolioState · precios en vivo (ticket 04)", () => {
     expect(result.current.state.customAssets![0].livePriceMxn).toBe(10500);
     expect(fake.db.upserts.length).toBe(writesBefore);
     // the saved portfolio keeps its own (old) price; the live one is device-only
-    expect(JSON.parse(localStorage.getItem(KEY)!).customAssets[0].livePriceMxn).toBe(10000);
+    expect(JSON.parse(localStorage.getItem(UKEY)!).customAssets[0].livePriceMxn).toBe(10000);
     expect(JSON.parse(localStorage.getItem("live_prices_v1")!).VOO).toEqual({ mxn: 10500, usd: 505 });
   });
 
@@ -481,8 +483,8 @@ describe("usePortfolioState · guardado seguro entre dispositivos (ticket 05)", 
 
   it("lo capturado sin red en una sesión ANTERIOR se conserva al abrir (base recordada en el dispositivo)", async () => {
     const agreed = baseState({ cardExpenses: [exp("a")] });
-    localStorage.setItem("portfolio_sync_base_v1", JSON.stringify({ userId: USER, updatedAt: V1, state: agreed }));
-    localStorage.setItem(KEY, JSON.stringify(baseState({ cardExpenses: [exp("sin-red-ayer"), exp("a")] })));
+    localStorage.setItem(BKEY, JSON.stringify({ userId: USER, updatedAt: V1, state: agreed }));
+    localStorage.setItem(UKEY, JSON.stringify(baseState({ cardExpenses: [exp("sin-red-ayer"), exp("a")] })));
     fake.db.row = { state: baseState({ cardExpenses: [exp("del-iphone"), exp("a")] }), updated_at: "2026-01-02T00:00:00.000Z" };
     const { result } = renderHook(() => usePortfolioState(USER));
     await waitFor(() => expect(fake.db.upserts.length).toBe(1));
@@ -548,8 +550,8 @@ describe("usePortfolioState · cambios pendientes que no se pierden (ticket 06)"
 
   it("al reabrir, una EDICIÓN pendiente se conserva si la nube no cambió (no gana la nube a ciegas)", async () => {
     const agreed = cloud();
-    localStorage.setItem("portfolio_sync_base_v1", JSON.stringify({ userId: USER, updatedAt: V1, state: agreed }));
-    localStorage.setItem(KEY, JSON.stringify(baseState({ instruments: [{ ...inst("nube"), name: "Renombrada sin red" }] })));
+    localStorage.setItem(BKEY, JSON.stringify({ userId: USER, updatedAt: V1, state: agreed }));
+    localStorage.setItem(UKEY, JSON.stringify(baseState({ instruments: [{ ...inst("nube"), name: "Renombrada sin red" }] })));
     fake.db.row = { state: agreed, updated_at: V1 };
     const { result } = renderHook(() => usePortfolioState(USER));
     await waitFor(() => expect(fake.db.row!.state.instruments[0].name).toBe("Renombrada sin red"));
@@ -586,8 +588,8 @@ describe("usePortfolioState · cambios pendientes que no se pierden (ticket 06)"
 
   it("al reabrir SIN red con un cambio pendiente de antes, se muestra como pendiente", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
-    localStorage.setItem("portfolio_sync_base_v1", JSON.stringify({ userId: USER, updatedAt: V1, state: cloud() }));
-    localStorage.setItem(KEY, JSON.stringify(baseState({ instruments: [inst("nube"), inst("pendiente")] })));
+    localStorage.setItem(BKEY, JSON.stringify({ userId: USER, updatedAt: V1, state: cloud() }));
+    localStorage.setItem(UKEY, JSON.stringify(baseState({ instruments: [inst("nube"), inst("pendiente")] })));
     fake.db.failSelect = true;
     const { result } = renderHook(() => usePortfolioState(USER));
     await waitFor(() => expect(result.current.syncStatus).toBe("retrying"));
@@ -602,5 +604,79 @@ describe("usePortfolioState · cambios pendientes que no se pierden (ticket 06)"
     expect(result.current.hasPendingChanges).toBe(false);
     act(() => result.current.addInstrument("Caja", 10, 1));
     expect(result.current.hasPendingChanges).toBe(true);
+  });
+});
+
+describe("usePortfolioState · copia del dispositivo separada por cuenta (ticket 07)", () => {
+  const V1 = "2026-01-01T00:00:00Z";
+
+  it("la copia vieja compartida se migra a la cuenta SI el dispositivo sabe que es suya", async () => {
+    const agreed = baseState({ instruments: [inst("nube")] });
+    localStorage.setItem("portfolio_sync_base_v1", JSON.stringify({ userId: USER, updatedAt: V1, state: agreed }));
+    localStorage.setItem(KEY, JSON.stringify(baseState({ instruments: [inst("nube"), inst("sin-subir")] })));
+    fake.db.row = { state: agreed, updated_at: V1 };
+    const { result } = renderHook(() => usePortfolioState(USER));
+    expect(result.current.state.instruments.map(i => i.id)).toEqual(["nube", "sin-subir"]); // nada se pierde
+    await waitFor(() => expect(fake.db.row!.state.instruments).toHaveLength(2));
+    expect(localStorage.getItem(KEY)).toBeNull();
+    expect(localStorage.getItem("portfolio_sync_base_v1")).toBeNull();
+    expect(JSON.parse(localStorage.getItem(UKEY)!).instruments).toHaveLength(2);
+  });
+
+  it("la copia vieja de OTRA cuenta no se migra, no se muestra y no se sube", async () => {
+    localStorage.setItem("portfolio_sync_base_v1", JSON.stringify({ userId: "otra-cuenta", updatedAt: V1, state: baseState() }));
+    localStorage.setItem(KEY, JSON.stringify(baseState({ instruments: [inst("de-otra-persona")] })));
+    const { result } = renderHook(() => usePortfolioState(USER)); // cuenta nueva, nube vacía
+    expect(result.current.state.instruments).toEqual([]);
+    await waitFor(() => expect(result.current.syncStatus).toBe("synced"));
+    await sleep(300);
+    expect(JSON.stringify(fake.db.upserts)).not.toContain("de-otra-persona");
+    expect(result.current.state.instruments).toEqual([]);
+  });
+
+  it("copia vieja sin dueño conocido: no se migra (los datos vienen de la nube)", async () => {
+    localStorage.setItem(KEY, JSON.stringify(baseState({ instruments: [inst("dueño-desconocido")] })));
+    fake.db.row = { state: baseState({ instruments: [inst("nube")] }), updated_at: V1 };
+    const { result } = renderHook(() => usePortfolioState(USER));
+    expect(result.current.state.instruments).toEqual([]);
+    await waitFor(() => expect(result.current.state.instruments.map(i => i.id)).toEqual(["nube"]));
+    await sleep(300);
+    expect(JSON.stringify(fake.db.upserts)).not.toContain("dueño-desconocido");
+  });
+
+  it("cada cuenta ve y guarda solo su copia, también si cambia la cuenta sin recargar", async () => {
+    localStorage.setItem(UKEY, JSON.stringify(baseState({ instruments: [inst("de-user-1")] })));
+    localStorage.setItem("portfolio_state_v3:user-2", JSON.stringify(baseState({ instruments: [inst("de-user-2")] })));
+    const hook = renderHook(({ uid }) => usePortfolioState(uid), { initialProps: { uid: USER as string | null } });
+    expect(hook.result.current.state.instruments.map(i => i.id)).toEqual(["de-user-1"]);
+    hook.rerender({ uid: "user-2" });
+    expect(hook.result.current.state.instruments.map(i => i.id)).toEqual(["de-user-2"]);
+    expect(JSON.parse(localStorage.getItem(UKEY)!).instruments[0].id).toBe("de-user-1"); // intacta
+  });
+
+  it("mientras no se sabe la cuenta (abriendo/cerrando sesión) no se lee ni se escribe ninguna copia", async () => {
+    localStorage.setItem(KEY, JSON.stringify(baseState({ instruments: [inst("copia-compartida")] })));
+    localStorage.setItem(UKEY, JSON.stringify(baseState({ instruments: [inst("de-user-1")] })));
+    const hook = renderHook(({ uid }) => usePortfolioState(uid), { initialProps: { uid: undefined as string | null | undefined } });
+    expect(hook.result.current.state.instruments).toEqual([]);
+    expect(hook.result.current.syncStatus).toBe("loading");
+    act(() => hook.result.current.addInstrument("No debe guardarse", 1, 1));
+    await sleep(50);
+    expect(JSON.parse(localStorage.getItem(KEY)!).instruments[0].id).toBe("copia-compartida"); // intacta
+    hook.rerender({ uid: USER });
+    expect(hook.result.current.state.instruments.map(i => i.id)).toEqual(["de-user-1"]);
+  });
+
+  it("al cerrar sesión se borra la copia de esa cuenta del dispositivo (la nube conserva todo)", async () => {
+    const { clearDeviceCopy } = await import("../lib/portfolioState");
+    localStorage.setItem(UKEY, "{}");
+    localStorage.setItem(BKEY, "{}");
+    localStorage.setItem("portfolio_state_v3:user-2", "{}");
+    localStorage.setItem("live_prices_v1", "{}");
+    clearDeviceCopy(USER);
+    expect(localStorage.getItem(UKEY)).toBeNull();
+    expect(localStorage.getItem(BKEY)).toBeNull();
+    expect(localStorage.getItem("live_prices_v1")).toBeNull();
+    expect(localStorage.getItem("portfolio_state_v3:user-2")).toBe("{}"); // otras cuentas no se tocan
   });
 });

@@ -26,7 +26,7 @@
 
 import { useState, useEffect, useMemo, useRef, type Dispatch, type SetStateAction } from "react";
 import { supabase } from "../lib/supabase";
-import { INITIAL_STATE, PORTFOLIO_STORAGE_KEY, type PortfolioState } from "../lib/portfolioState";
+import { INITIAL_STATE, SYNC_BASE_STORAGE_KEY, baseKeyFor, cacheKeyFor, type PortfolioState } from "../lib/portfolioState";
 import { mergeWithCloud } from "../lib/mergePortfolio";
 
 /**
@@ -39,8 +39,7 @@ import { mergeWithCloud } from "../lib/mergePortfolio";
  */
 export type SyncStatus = "offline" | "loading" | "retrying" | "syncing" | "synced" | "error";
 
-/** localStorage key of the last cloud version this device agreed with. */
-export const SYNC_BASE_STORAGE_KEY = "portfolio_sync_base_v1";
+export { SYNC_BASE_STORAGE_KEY };
 export const CONFLICT_NOTICE = "Tu último cambio no se guardó porque se actualizó desde otro dispositivo.";
 
 type Base = { updatedAt: string | null; state: PortfolioState };
@@ -67,7 +66,7 @@ const isMissingFunction = (e: any) =>
 
 function readPersistedBase(userId: string): Base | null {
   try {
-    const b = JSON.parse(localStorage.getItem(SYNC_BASE_STORAGE_KEY) || "null");
+    const b = JSON.parse(localStorage.getItem(baseKeyFor(userId)) || "null");
     if (b && b.userId === userId && b.state && typeof b.state === "object") {
       return { updatedAt: b.updatedAt ?? null, state: b.state };
     }
@@ -78,7 +77,7 @@ function readPersistedBase(userId: string): Base | null {
 }
 
 export function useCloudSync(
-  userId: string | null,
+  userId: string | null | undefined,
   state: PortfolioState,
   setState: Dispatch<SetStateAction<PortfolioState>>
 ): {
@@ -117,7 +116,7 @@ export function useCloudSync(
     baseRef.current = { updatedAt, state: s };
     setBaseTick(t => t + 1);
     try {
-      localStorage.setItem(SYNC_BASE_STORAGE_KEY, JSON.stringify({ userId: uid, updatedAt, state: s }));
+      localStorage.setItem(baseKeyFor(uid), JSON.stringify({ userId: uid, updatedAt, state: s }));
     } catch {
       /* storage full: the in-memory base still protects this session */
     }
@@ -256,6 +255,10 @@ export function useCloudSync(
     loadedRef.current = false;
     baseRef.current = null;
     conflictStreakRef.current = 0;
+    if (userId === undefined) {
+      setSyncStatus("loading"); // waiting to know the account
+      return;
+    }
     if (!userId || !supabase) {
       setSyncStatus("offline");
       return;
@@ -391,8 +394,9 @@ export function useCloudSync(
 
   // ------------------------------------- (2) every change: cache + conditional save
   useEffect(() => {
+    if (userId === undefined) return; // account not known yet: never write a device copy
     try {
-      localStorage.setItem(PORTFOLIO_STORAGE_KEY, JSON.stringify(state));
+      localStorage.setItem(cacheKeyFor(userId), JSON.stringify(state));
     } catch (e) {
       console.error("Could not write portfolio state to localStorage:", e);
     }

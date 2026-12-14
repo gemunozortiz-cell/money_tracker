@@ -7,8 +7,55 @@
 
 import { FinancialInstrument, InstrumentType, BitcoinPurchase, CustomAsset, CustomAssetPurchase, CreditCard, CreditCardExpense, Transaction, UserProfile } from "../types";
 
-/** localStorage key of the on-device copy of the portfolio. */
+/**
+ * localStorage keys of the on-device copy of the portfolio.
+ *  - signed in: one copy PER ACCOUNT ("portfolio_state_v3:<userId>")
+ *  - local-only mode (no Supabase): the plain key, which is also where every
+ *    account's copy lived before copies were per account (legacy)
+ */
 export const PORTFOLIO_STORAGE_KEY = "portfolio_state_v3";
+/** Last cloud version each account agreed with on this device (see useCloudSync). */
+export const SYNC_BASE_STORAGE_KEY = "portfolio_sync_base_v1";
+const LIVE_PRICES_KEY = "live_prices_v1";
+
+export const cacheKeyFor = (userId: string | null | undefined) =>
+  userId ? `${PORTFOLIO_STORAGE_KEY}:${userId}` : PORTFOLIO_STORAGE_KEY;
+export const baseKeyFor = (userId: string) => `${SYNC_BASE_STORAGE_KEY}:${userId}`;
+
+/**
+ * One-time move of the shared (pre per-account) device copy to this account.
+ * It only moves if the device KNOWS the copy is this account's: the shared
+ * sync base records which account it belongs to. Otherwise nothing is moved
+ * (the copy may be someone else's); this account's data comes from the cloud.
+ */
+export function migrateLegacyDeviceCopy(userId: string) {
+  try {
+    if (localStorage.getItem(cacheKeyFor(userId)) !== null) return;
+    const legacyBase = JSON.parse(localStorage.getItem(SYNC_BASE_STORAGE_KEY) || "null");
+    if (!legacyBase || legacyBase.userId !== userId) return;
+    const legacyCache = localStorage.getItem(PORTFOLIO_STORAGE_KEY);
+    if (legacyCache !== null) localStorage.setItem(cacheKeyFor(userId), legacyCache);
+    localStorage.setItem(baseKeyFor(userId), JSON.stringify(legacyBase));
+    localStorage.removeItem(PORTFOLIO_STORAGE_KEY);
+    localStorage.removeItem(SYNC_BASE_STORAGE_KEY);
+  } catch (e) {
+    console.warn("Could not migrate the device copy:", e);
+  }
+}
+
+/**
+ * Sign-out: remove this account's copy from the device (the cloud keeps everything).
+ * Also removes the old shared copy and live prices, so nothing of this account stays behind.
+ */
+export function clearDeviceCopy(userId: string) {
+  for (const key of [cacheKeyFor(userId), baseKeyFor(userId), PORTFOLIO_STORAGE_KEY, SYNC_BASE_STORAGE_KEY, LIVE_PRICES_KEY]) {
+    try {
+      localStorage.removeItem(key);
+    } catch {
+      /* ignore */
+    }
+  }
+}
 
 export interface PortfolioState {
   instruments: FinancialInstrument[];
@@ -186,10 +233,12 @@ export const DEMO_STATE: PortfolioState = {
 // New users / local-only first run start EMPTY. Demo is opt-in.
 export const INITIAL_STATE: PortfolioState = EMPTY_STATE;
 
-/** Reads the on-device copy of the portfolio (normalizing old shapes), or the initial state. */
-export function loadCachedPortfolioState(): PortfolioState {
+/** Reads this account's on-device copy (normalizing old shapes), or the initial state. */
+export function loadCachedPortfolioState(userId: string | null | undefined): PortfolioState {
+  if (userId === undefined) return INITIAL_STATE; // account not known yet: don't guess whose copy
   try {
-    const stored = localStorage.getItem(PORTFOLIO_STORAGE_KEY);
+    if (userId) migrateLegacyDeviceCopy(userId);
+    const stored = localStorage.getItem(cacheKeyFor(userId));
     if (stored) {
       const parsed = JSON.parse(stored);
       // Ensure standard fields look right

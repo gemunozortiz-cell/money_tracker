@@ -21,6 +21,7 @@ import { CustomInvestmentsTracker } from "./components/CustomInvestmentsTracker"
 import { MarketsAndNews } from "./components/MarketsAndNews";
 import { OnboardingWizard } from "./components/OnboardingWizard";
 import { getPushState, subscribeToPush, unsubscribeFromPush } from "./lib/push";
+import { cacheKeyFor, clearDeviceCopy } from "./lib/portfolioState";
 import {
   PiggyBank, PlusCircle, Zap, RotateCcw, Settings, X,
   Download, Upload, Trash2, LogOut, Cloud, CloudOff, Loader2 as Spinner, CheckCircle2, AlertCircle, Sparkles, Bell, ChevronRight, RefreshCw
@@ -68,7 +69,11 @@ export default function App() {
     syncNow,
     syncNotice,
     dismissSyncNotice
-  } = usePortfolioState(user?.id || null);
+  } = usePortfolioState(
+    // With accounts on, `undefined` = session not known yet (opening / signing out):
+    // no device copy is read or written until we know whose it is.
+    authConfigured ? user?.id ?? undefined : null
+  );
 
   // Sync conflict notice ("se actualizó desde otro dispositivo"): hides itself after a while.
   useEffect(() => {
@@ -425,7 +430,7 @@ export default function App() {
         if (!parsed.instruments || !parsed.creditCards) {
           throw new Error("Archivo no parece un respaldo válido.");
         }
-        localStorage.setItem("portfolio_state_v3", JSON.stringify(parsed));
+        localStorage.setItem(cacheKeyFor(user?.id), JSON.stringify(parsed));
         window.location.reload();
       } catch (err: any) {
         setImportError(err?.message || "No se pudo leer el archivo.");
@@ -697,8 +702,13 @@ export default function App() {
                   </div>
                   <button
                     onClick={async () => {
-                      if (confirm("¿Cerrar sesión? Tus datos quedan en la nube; vuelves a iniciar sesión cuando quieras.")) {
+                      const msg = hasPendingChanges
+                        ? "Tienes cambios que AÚN NO se suben a la nube. Si cierras sesión ahora se borrarán de este dispositivo y se perderán.\n\n¿Cerrar sesión de todos modos?"
+                        : "¿Cerrar sesión? Tus datos quedan en la nube y se borran de este dispositivo; vuelves a iniciar sesión cuando quieras.";
+                      if (confirm(msg)) {
+                        const uid = user.id;
                         await signOut();
+                        clearDeviceCopy(uid); // the cloud keeps everything
                         setShowSettings(false);
                       }
                     }}
