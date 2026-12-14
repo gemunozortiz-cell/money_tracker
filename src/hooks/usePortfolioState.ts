@@ -28,7 +28,7 @@ export function usePortfolioState(userId: string | null = null) {
   const state = useMemo(() => applyLivePrices(persisted, livePrices), [persisted, livePrices]);
 
   // === Supabase sync (see useCloudSync) — live prices never reach it ===
-  const { syncStatus, lastSyncedAt } = useCloudSync(userId, persisted, setState);
+  const { syncStatus, lastSyncedAt, syncNotice, dismissSyncNotice } = useCloudSync(userId, persisted, setState);
 
   // Keep the last known prices on this device so the app opens with them.
   useEffect(() => {
@@ -721,6 +721,8 @@ export function usePortfolioState(userId: string | null = null) {
     updateCreditCardDetails,
     // Sync info
     syncStatus,
-    lastSyncedAt
+    lastSyncedAt,
+    syncNotice,
+    dismissSyncNotice
   };
 }

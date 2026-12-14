@@ -52,6 +52,13 @@ describe("mergeLocalAdditions", () => {
     expect(r.droppedLocalEdits).toBe(2);
   });
 
+  it("una edición local que la nube ya tiene (p. ej. el eco de mi propio guardado) NO cuenta como perdida", () => {
+    const base = S({ instruments: [inst("x", 100)], cardExpenses: [exp("a")] });
+    const local = S({ instruments: [inst("x", 999)], cardExpenses: [] }); // editó x, borró a
+    const cloud = local; // ya se guardó
+    expect(mergeLocalAdditions(base, local, cloud).droppedLocalEdits).toBe(0);
+  });
+
   it("no duplica algo que ya llegó a la nube por otro camino", () => {
     const base = S();
     const local = S({ cardExpenses: [exp("mismo")] });

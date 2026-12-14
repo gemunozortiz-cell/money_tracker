@@ -15,10 +15,17 @@ const fake = vi.hoisted(() => {
   const db = {
     row: null as null | { state: any; updated_at: string },
     failSelect: false,
+    rpcMissing: false,
     upserts: [] as any[],
+    rpcCalls: [] as any[],
     clock: Date.UTC(2026, 0, 1),
   };
   let realtimeHandler: ((payload: any) => void) | null = null;
+  let subscribeCb: ((status: string) => void) | null = null;
+  const nextVersion = () => {
+    db.clock += 1000;
+    return new Date(db.clock).toISOString();
+  };
 
   const client = {
     from(_table: string) {
@@ -45,13 +52,31 @@ const fake = vi.hoisted(() => {
         },
       };
     },
+    // Same contract as supabase/02_guardado_condicional.sql
+    async rpc(name: string, args: any) {
+      if (name !== "save_portfolio") throw new Error("rpc no simulado: " + name);
+      db.rpcCalls.push(structuredClone(args));
+      if (db.rpcMissing) return { data: null, error: { code: "PGRST202", message: "Could not find the function public.save_portfolio" } };
+      const { p_state, p_base_updated_at } = args;
+      if (!db.row) {
+        if (p_base_updated_at != null) return { data: { saved: false, updated_at: null, state: null }, error: null };
+      } else if (p_base_updated_at == null || db.row.updated_at !== p_base_updated_at) {
+        return { data: { saved: false, updated_at: db.row.updated_at, state: structuredClone(db.row.state) }, error: null };
+      }
+      const ts = nextVersion();
+      db.upserts.push({ user_id: "user-1", state: structuredClone(p_state) });
+      db.row = { state: structuredClone(p_state), updated_at: ts };
+      return { data: { saved: true, updated_at: ts }, error: null };
+    },
     channel(_name: string) {
       const ch: any = {
         on(_evt: string, _filter: any, handler: (p: any) => void) {
           realtimeHandler = handler;
           return ch;
         },
-        subscribe() {
+        subscribe(cb?: (status: string) => void) {
+          subscribeCb = cb || null;
+          cb?.("SUBSCRIBED");
           return ch;
         },
       };
@@ -64,12 +89,20 @@ const fake = vi.hoisted(() => {
     db,
     client,
     push: (payload: any) => realtimeHandler?.(payload),
+    resubscribe: () => subscribeCb?.("SUBSCRIBED"),
+    /** Another device saves straight to the cloud (no realtime notification). */
+    otherDeviceSaves(state: any) {
+      db.row = { state: structuredClone(state), updated_at: nextVersion() };
+    },
     reset() {
       db.row = null;
       db.failSelect = false;
+      db.rpcMissing = false;
+      db.rpcCalls = [];
       db.upserts = [];
       db.clock = Date.UTC(2026, 0, 1);
       realtimeHandler = null;
+      subscribeCb = null;
     },
   };
 });
@@ -158,6 +191,7 @@ describe("usePortfolioState · carga inicial desde la nube", () => {
   it("si la nube está vacía, sube lo que hay en el dispositivo", async () => {
     localStorage.setItem(KEY, JSON.stringify(baseState({ instruments: [inst("local")] })));
     const { result } = renderHook(() => usePortfolioState(USER));
+    await waitFor(() => expect(fake.db.upserts).toHaveLength(1));
     await waitFor(() => expect(result.current.syncStatus).toBe("synced"));
     expect(fake.db.upserts[0]).toMatchObject({ user_id: USER });
     expect(fake.db.upserts[0].state.instruments.map((i: any) => i.id)).toEqual(["local"]);
@@ -315,14 +349,15 @@ describe("usePortfolioState · guardado y tiempo real", () => {
     });
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, init] = fetchMock.mock.calls[0];
-    expect(String(url)).toMatch(/\/rest\/v1\/portfolios$/);
+    expect(String(url)).toMatch(/\/rest\/v1\/rpc\/save_portfolio$/);
     expect(init.keepalive).toBe(true);
     expect(init.headers.Authorization).toBe("Bearer tok-123");
-    expect(init.headers.Prefer).toBe("resolution=merge-duplicates");
-    expect(JSON.parse(init.body).state.instruments).toHaveLength(2);
+    const body = JSON.parse(init.body);
+    expect(body.p_state.instruments).toHaveLength(2);
+    expect(body.p_base_updated_at).toBe("2026-01-01T00:00:00Z"); // conditional, like every save
   });
 
-  it("CURRENT BEHAVIOUR (ticket 05 lo cambiará): tras cualquier guardado, cada vez que la app se oculta vuelve a subir TODO aunque no haya nada pendiente", async () => {
+  it("ticket 05: si ya se guardó todo, ocultar la app NO vuelve a subir nada", async () => {
     const { result } = await loaded();
     act(() => result.current.addInstrument("Caja", 10, 500));
     await sleep(400); // el guardado normal ya terminó: no hay nada pendiente
@@ -332,7 +367,7 @@ describe("usePortfolioState · guardado y tiempo real", () => {
     act(() => {
       window.dispatchEvent(new Event("pagehide"));
     });
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });
 
@@ -379,5 +414,101 @@ describe("usePortfolioState · precios en vivo (ticket 04)", () => {
     const s1 = result.current.state;
     act(() => result.current.updateCustomAssetPrices({ VOO: { mxn: 11000, usd: 550 } }));
     expect(result.current.state).toBe(s1);
+  });
+});
+
+describe("usePortfolioState · guardado seguro entre dispositivos (ticket 05)", () => {
+  const exp = (id: string) => ({ id, cardId: "c1", concept: id, amount: 10, date: "2026-12-01" });
+  const V1 = "2026-01-01T00:00:00Z";
+  async function loaded(cloud: any = baseState({ instruments: [inst("nube")] })) {
+    fake.db.row = { state: cloud, updated_at: V1 };
+    const hook = renderHook(() => usePortfolioState(USER));
+    await waitFor(() => expect(hook.result.current.syncStatus).toBe("synced"));
+    await sleep(250);
+    return hook;
+  }
+  const comeBack = () =>
+    act(() => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+
+  it("al abrir la app no reenvía a la nube lo que acaba de leer", async () => {
+    await loaded();
+    expect(fake.db.rpcCalls).toHaveLength(0);
+    expect(fake.db.upserts).toHaveLength(0);
+  });
+
+  it("iPhone y PC agregan cosas distintas: se conservan TODAS", async () => {
+    const { result } = await loaded();
+    fake.otherDeviceSaves(baseState({ instruments: [inst("nube"), inst("del-iphone")] })); // sin aviso en tiempo real
+    act(() => result.current.addInstrument("De la PC", 10, 500));
+    await waitFor(() => expect(fake.db.row!.state.instruments.map((i: any) => i.name)).toEqual(["nube", "del-iphone", "De la PC"]));
+    expect(result.current.state.instruments.map(i => i.name)).toEqual(["nube", "del-iphone", "De la PC"]);
+    expect(fake.db.rpcCalls).toHaveLength(2); // 1 rechazado (versión vieja) + 1 bueno tras fusionar
+    expect(result.current.syncNotice).toBeNull();
+    await waitFor(() => expect(result.current.syncStatus).toBe("synced"));
+  });
+
+  it("una pestaña 'dormida' que vuelve relee la nube y no borra nada de la otra", async () => {
+    const { result } = await loaded(baseState({ cardExpenses: [exp("a")] }));
+    fake.otherDeviceSaves(baseState({ cardExpenses: [exp("del-iphone"), exp("a")] }));
+    comeBack();
+    await waitFor(() => expect(result.current.state.cardExpenses.map(e => e.id)).toEqual(["del-iphone", "a"]));
+    await sleep(300);
+    expect(fake.db.rpcCalls).toHaveLength(0); // solo leyó; nada que subir
+    // y lo siguiente que haga se guarda sin choque, sobre la versión nueva
+    act(() => result.current.addInstrument("Caja", 10, 1));
+    await waitFor(() => expect(fake.db.rpcCalls).toHaveLength(1));
+    expect(fake.db.row!.state.cardExpenses.map((e: any) => e.id)).toEqual(["del-iphone", "a"]);
+  });
+
+  it("conflicto de edición: gana la nube y se avisa", async () => {
+    const { result } = await loaded();
+    fake.otherDeviceSaves(baseState({ instruments: [{ ...inst("nube"), name: "Editada en iPhone" }] }));
+    act(() => result.current.updateInstrumentDetails("nube", { name: "Editada en PC" }));
+    await waitFor(() => expect(result.current.syncNotice).toMatch(/no se guardó porque se actualizó desde otro dispositivo/));
+    expect(result.current.state.instruments[0].name).toBe("Editada en iPhone");
+    expect(fake.db.row!.state.instruments[0].name).toBe("Editada en iPhone");
+    await sleep(300);
+    expect(fake.db.rpcCalls).toHaveLength(1); // nada más que subir
+    act(() => result.current.dismissSyncNotice());
+    expect(result.current.syncNotice).toBeNull();
+  });
+
+  it("lo capturado sin red en una sesión ANTERIOR se conserva al abrir (base recordada en el dispositivo)", async () => {
+    const agreed = baseState({ cardExpenses: [exp("a")] });
+    localStorage.setItem("portfolio_sync_base_v1", JSON.stringify({ userId: USER, updatedAt: V1, state: agreed }));
+    localStorage.setItem(KEY, JSON.stringify(baseState({ cardExpenses: [exp("sin-red-ayer"), exp("a")] })));
+    fake.db.row = { state: baseState({ cardExpenses: [exp("del-iphone"), exp("a")] }), updated_at: "2026-01-02T00:00:00.000Z" };
+    const { result } = renderHook(() => usePortfolioState(USER));
+    await waitFor(() => expect(fake.db.upserts.length).toBe(1));
+    expect(result.current.state.cardExpenses.map(e => e.id)).toEqual(["sin-red-ayer", "del-iphone", "a"]);
+    expect(fake.db.row!.state.cardExpenses.map((e: any) => e.id)).toEqual(["sin-red-ayer", "del-iphone", "a"]);
+  });
+
+  it("al reconectar el tiempo real, relee la nube", async () => {
+    const { result } = await loaded();
+    fake.otherDeviceSaves(baseState({ instruments: [inst("nube"), inst("mientras-desconectado")] }));
+    act(() => fake.resubscribe());
+    await waitFor(() => expect(result.current.state.instruments.map(i => i.id)).toEqual(["nube", "mientras-desconectado"]));
+  });
+
+  it("un cambio remoto en tiempo real mientras tengo algo sin guardar: se conservan ambos", async () => {
+    const { result } = await loaded();
+    act(() => result.current.addInstrument("Mío sin guardar", 10, 1));
+    act(() => fake.otherDeviceSaves(baseState({ instruments: [inst("nube"), inst("remoto")] })));
+    act(() => fake.push({ eventType: "UPDATE", new: { state: fake.db.row!.state, updated_at: fake.db.row!.updated_at } }));
+    await waitFor(() => expect(fake.db.row!.state.instruments.map((i: any) => i.name)).toEqual(["nube", "remoto", "Mío sin guardar"]));
+  });
+
+  it("si la función de Supabase aún no está instalada, guarda a la manera anterior", async () => {
+    const { result } = await loaded();
+    fake.db.rpcMissing = true;
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    act(() => result.current.addInstrument("Caja", 10, 500));
+    await waitFor(() => expect(fake.db.upserts).toHaveLength(1));
+    expect(fake.db.row!.state.instruments).toHaveLength(2);
+    await waitFor(() => expect(result.current.syncStatus).toBe("synced"));
   });
 });

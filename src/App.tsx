@@ -63,8 +63,17 @@ export default function App() {
     deleteCustomAssetPurchase,
     updateCustomAssetPrices,
     syncStatus,
-    lastSyncedAt
+    lastSyncedAt,
+    syncNotice,
+    dismissSyncNotice
   } = usePortfolioState(user?.id || null);
+
+  // Sync conflict notice ("se actualizó desde otro dispositivo"): hides itself after a while.
+  useEffect(() => {
+    if (!syncNotice) return;
+    const t = setTimeout(dismissSyncNotice, 12000);
+    return () => clearTimeout(t);
+  }, [syncNotice]);
 
   // Live data (real APIs through backend)
   const btc = useLiveBtc();
@@ -510,6 +519,19 @@ export default function App() {
           </div>
         </div>
       </header>
+
+      {/* Sync conflict notice */}
+      {syncNotice && (
+        <div
+          role="status"
+          className="fixed left-4 right-4 z-50 max-w-md mx-auto bg-amber-500 text-slate-950 rounded-2xl shadow-2xl p-3.5 border border-amber-300/60 flex items-start gap-3"
+          style={{ top: "calc(env(safe-area-inset-top) + 64px)" }}
+        >
+          <AlertCircle className="w-5 h-5 flex-shrink-0 mt-0.5" />
+          <p className="flex-1 text-xs font-semibold">{syncNotice}</p>
+          <button onClick={dismissSyncNotice} aria-label="Cerrar aviso" className="text-slate-900/70 hover:text-slate-950 font-bold text-base">×</button>
+        </div>
+      )}
 
       {/* Toast */}
       {optimizationToast && (

@@ -61,12 +61,15 @@ export function mergeLocalAdditions(base: PortfolioState, local: PortfolioState,
     keptLocalAdditions += added.length;
     merged[key] = added.length === 0 ? cloudList : PREPEND.includes(key) ? [...added, ...cloudList] : [...cloudList, ...added];
 
-    // Count local edits/deletions of items that already existed (they lose to the cloud).
+    // Count local edits/deletions of items that already existed and that the
+    // cloud does NOT already reflect (those are discarded: the cloud wins).
     const baseMap = byId(baseList);
     const localMap = byId(localList);
+    const cloudMap = byId(cloudList);
     for (const [id, baseItem] of baseMap) {
-      const localItem = localMap.get(id);
-      if (!localItem || JSON.stringify(localItem) !== JSON.stringify(baseItem)) droppedLocalEdits++;
+      const localJson = JSON.stringify(localMap.get(id));
+      if (localJson === JSON.stringify(baseItem)) continue; // not touched here
+      if (localJson !== JSON.stringify(cloudMap.get(id))) droppedLocalEdits++;
     }
   }
 

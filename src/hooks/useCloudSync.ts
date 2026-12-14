@@ -2,12 +2,26 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  *
- * Cloud sync of the portfolio with Supabase.
- * Cloud is source-of-truth when signed in; localStorage stays in sync as offline cache.
- *  (1)   on sign-in: load the cloud snapshot (or seed it from the device)
- *  (1.5) Realtime: apply newer changes written by other devices
- *  (2)   on every change: write the device cache + debounced upsert to the cloud
- *  (3)   on hide/close: flush a pending write with fetch+keepalive
+ * Cloud sync of the portfolio with Supabase (safe between iPhone and PC).
+ *
+ * Model
+ *  - "base": the last cloud version this device agreed with ({ updatedAt, state }).
+ *    It is kept in localStorage too, so changes that never reached the cloud
+ *    (app closed offline, rejected save) are recognised as such on next open.
+ *  - "dirty": the local portfolio differs from the base → there is something to save.
+ *  - Every save goes through the Supabase function save_portfolio(state, base
+ *    version). If the cloud changed meanwhile, the server refuses and returns
+ *    the current cloud copy; the app then merges (additions on both sides are
+ *    kept, edit/delete conflicts → cloud wins + notice) and saves again.
+ *  - All cloud operations run one at a time (a small queue), so a refresh, a
+ *    realtime push and a save can never interleave.
+ *
+ * Moments
+ *  (1)   sign-in: read the cloud (nothing is uploaded until this succeeds; retries with backoff)
+ *  (1.5) realtime: apply newer versions written by other devices
+ *  (1.6) back to foreground / reconnect: re-read the cloud before saving
+ *  (2)   every change: device cache + debounced conditional save
+ *  (3)   hide/close: if (and only if) there is an unsaved change, send it with fetch+keepalive
  */
 
 import { useState, useEffect, useRef, type Dispatch, type SetStateAction } from "react";
@@ -21,56 +35,232 @@ import { mergeLocalAdditions } from "../lib/mergePortfolio";
  * retrying – the first read failed; working on the device copy, retrying (nothing is uploaded)
  * syncing  – saving a change to the cloud
  * synced   – cloud and device agree
- * error    – a save failed (the change stays on the device)
+ * error    – a save failed (the change stays on the device and is retried)
  */
 export type SyncStatus = "offline" | "loading" | "retrying" | "syncing" | "synced" | "error";
+
+/** localStorage key of the last cloud version this device agreed with. */
+export const SYNC_BASE_STORAGE_KEY = "portfolio_sync_base_v1";
+export const CONFLICT_NOTICE = "Tu último cambio no se guardó porque se actualizó desde otro dispositivo.";
+
+type Base = { updatedAt: string | null; state: PortfolioState };
+
+const normalize = (s: any): PortfolioState => ({ ...INITIAL_STATE, ...(s || {}) });
+
+/** Same portfolio content, ignoring the device-local time machine offset. */
+export function sameContent(a: any, b: any): boolean {
+  const keys = new Set([...Object.keys(a || {}), ...Object.keys(b || {})]);
+  keys.delete("currentDateOffsetDays");
+  for (const k of keys) if (JSON.stringify(a?.[k]) !== JSON.stringify(b?.[k])) return false;
+  return true;
+}
+
+/** Postgres/PostgREST/Realtime timestamps → ms (formats differ slightly between them). */
+export function versionMs(v: string | null | undefined): number {
+  if (!v) return 0;
+  const iso = v.replace(" ", "T").replace(/([+-]\d\d)$/, "$1:00");
+  return Date.parse(iso) || 0;
+}
+
+const isMissingFunction = (e: any) =>
+  e?.code === "PGRST202" || e?.code === "42883" || /could not find the function/i.test(e?.message || "");
+
+function readPersistedBase(userId: string): Base | null {
+  try {
+    const b = JSON.parse(localStorage.getItem(SYNC_BASE_STORAGE_KEY) || "null");
+    if (b && b.userId === userId && b.state && typeof b.state === "object") {
+      return { updatedAt: b.updatedAt ?? null, state: b.state };
+    }
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
 
 export function useCloudSync(
   userId: string | null,
   state: PortfolioState,
   setState: Dispatch<SetStateAction<PortfolioState>>
-): { syncStatus: SyncStatus; lastSyncedAt: Date | null } {
-  // Cloud is source-of-truth when signed in. localStorage stays in sync as offline cache.
+): { syncStatus: SyncStatus; lastSyncedAt: Date | null; syncNotice: string | null; dismissSyncNotice: () => void } {
   const [syncStatus, setSyncStatus] = useState<SyncStatus>("offline");
   const [lastSyncedAt, setLastSyncedAt] = useState<Date | null>(null);
-  const hasLoadedFromCloudRef = useRef<boolean>(false);
-  const cloudWriteTimerRef = useRef<number | null>(null);
-  // When true, the current state update came from a Realtime push from another device
-  // (or the same device's own write echo) — skip writing it back to avoid loops.
-  const applyingRealtimeRef = useRef<boolean>(false);
-  // Latest cloud `updated_at` (ms) we've applied or written. Guards against a
-  // stale Realtime push (e.g. a delayed echo of an older state, or another
-  // device that was behind) overwriting a newer local edit — the "expense
-  // appears then vanishes" class of bug.
-  const lastUpdatedAtRef = useRef<number>(0);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
 
-  // Latest local state, readable from async callbacks without re-subscribing.
   const stateRef = useRef(state);
   stateRef.current = state;
+  const userRef = useRef(userId);
+  userRef.current = userId;
 
-  // (1) On sign-in: read the cloud snapshot.
+  const loadedRef = useRef(false); // first cloud read succeeded
+  const baseRef = useRef<Base | null>(null);
+  const saveTimerRef = useRef<number | undefined>(undefined);
+  const retryTimerRef = useRef<number | undefined>(undefined);
+  const queueRef = useRef<Promise<void>>(Promise.resolve());
+  const conflictStreakRef = useRef(0);
+  const warnedLegacyRef = useRef(false);
+
+  // ---------------------------------------------------------------- helpers
+  const isDirty = () => !!baseRef.current && !sameContent(stateRef.current, baseRef.current.state);
+
+  const setBase = (uid: string, updatedAt: string | null, s: PortfolioState) => {
+    baseRef.current = { updatedAt, state: s };
+    try {
+      localStorage.setItem(SYNC_BASE_STORAGE_KEY, JSON.stringify({ userId: uid, updatedAt, state: s }));
+    } catch {
+      /* storage full: the in-memory base still protects this session */
+    }
+  };
+
+  /** Run cloud operations strictly one after another. */
+  const enqueue = (task: () => Promise<void>) => {
+    queueRef.current = queueRef.current.then(task).catch(e => console.error("[Sync]", e?.message || e));
+    return queueRef.current;
+  };
+
+  /**
+   * Take a cloud version as the new base, keeping what this device ADDED since
+   * the previous base. Local edits/deletions the cloud doesn't reflect are
+   * discarded (cloud wins) and the user is told.
+   */
+  const adoptCloud = (uid: string, cloudRaw: any, updatedAt: string | null) => {
+    const cloud = normalize(cloudRaw);
+    const mergeBase = baseRef.current?.state ?? stateRef.current;
+    const preview = mergeLocalAdditions(mergeBase, stateRef.current, cloud);
+    if (preview.keptLocalAdditions || preview.droppedLocalEdits) {
+      console.warn(
+        `[Sync] Fusión con la nube: ${preview.keptLocalAdditions} agregado(s) de este dispositivo se conservan; ` +
+          `${preview.droppedLocalEdits} edición(es) local(es) descartadas.`
+      );
+    }
+    setState(prev => {
+      const { state: merged } = mergeLocalAdditions(mergeBase, prev, cloud);
+      return { ...merged, currentDateOffsetDays: prev.currentDateOffsetDays };
+    });
+    setBase(uid, updatedAt, cloud);
+    if (preview.droppedLocalEdits > 0) setSyncNotice(CONFLICT_NOTICE);
+  };
+
+  const scheduleSave = (uid: string, delay = 150) => {
+    window.clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = window.setTimeout(() => {
+      saveTimerRef.current = undefined;
+      void enqueue(() => saveNow(uid));
+    }, delay);
+  };
+
+  const scheduleRetry = (uid: string, delay = 15000) => {
+    window.clearTimeout(retryTimerRef.current);
+    retryTimerRef.current = window.setTimeout(() => scheduleSave(uid, 0), delay);
+  };
+
+  // Old-style blind save, only used if the save_portfolio function isn't installed yet.
+  const legacySave = async (uid: string, toSave: PortfolioState) => {
+    if (!warnedLegacyRef.current) {
+      warnedLegacyRef.current = true;
+      console.warn("[Sync] save_portfolio no existe en Supabase: usando guardado sin verificación de versión.");
+    }
+    const { data, error } = await supabase!
+      .from("portfolios")
+      .upsert({ user_id: uid, state: toSave })
+      .select("updated_at")
+      .maybeSingle();
+    if (error) throw error;
+    setBase(uid, data?.updated_at ?? null, toSave);
+  };
+
+  const saveNow = async (uid: string) => {
+    if (!supabase || userRef.current !== uid || !loadedRef.current || !baseRef.current) return;
+    if (!isDirty()) {
+      setSyncStatus("synced");
+      return;
+    }
+    const toSave = stateRef.current;
+    const base = baseRef.current;
+    setSyncStatus("syncing");
+    try {
+      const { data, error } = await supabase.rpc("save_portfolio", {
+        p_state: toSave,
+        p_base_updated_at: base.updatedAt
+      });
+      if (userRef.current !== uid) return;
+      if (error) {
+        if (!isMissingFunction(error)) throw error;
+        await legacySave(uid, toSave);
+      } else if (data?.saved) {
+        setBase(uid, data.updated_at ?? null, toSave);
+      } else {
+        // The cloud changed since our base (another device saved): merge and try again.
+        conflictStreakRef.current++;
+        console.warn("[Sync] Conflicto: la nube cambió desde otro dispositivo; fusionando y reintentando.");
+        if (data?.state == null) setBase(uid, null, normalize({}));
+        else adoptCloud(uid, data.state, data.updated_at ?? null);
+        setLastSyncedAt(new Date());
+        if (conflictStreakRef.current > 3) {
+          setSyncStatus("error");
+          scheduleRetry(uid);
+        } else {
+          scheduleSave(uid);
+        }
+        return;
+      }
+      conflictStreakRef.current = 0;
+      window.clearTimeout(retryTimerRef.current);
+      setSyncStatus("synced");
+      setLastSyncedAt(new Date());
+      if (isDirty()) scheduleSave(uid); // something changed while we were saving
+    } catch (e: any) {
+      console.error("Supabase sync failed:", e?.message || e);
+      setSyncStatus("error");
+      scheduleRetry(uid);
+    }
+  };
+
+  /** Re-read the cloud; adopt it if another device saved since our base. */
+  const refresh = (uid: string) =>
+    enqueue(async () => {
+      if (!supabase || userRef.current !== uid || !loadedRef.current) return;
+      const { data, error } = await supabase
+        .from("portfolios")
+        .select("state, updated_at")
+        .eq("user_id", uid)
+        .maybeSingle();
+      if (userRef.current !== uid) return;
+      if (error) {
+        console.warn("[Sync] No se pudo releer la nube:", error.message || error);
+      } else if (data && versionMs(data.updated_at) !== versionMs(baseRef.current?.updatedAt)) {
+        console.log("[Sync] La nube cambió mientras la app estaba en segundo plano; actualizando.");
+        adoptCloud(uid, data.state, data.updated_at ?? null);
+        setLastSyncedAt(new Date());
+      }
+      scheduleSave(uid); // no-op unless there's something unsaved
+    });
+
+  // ------------------------------------------------- (1) sign-in: first read
   // SAFETY RULE: nothing is ever written to the cloud until this read has
   // succeeded at least once. If it fails (Supabase down, timeout, no signal),
   // the app keeps working on the device copy and retries with backoff, on
-  // reconnect and when the app comes back to the foreground. Things captured
-  // meanwhile are merged into the cloud copy (never the other way around).
+  // reconnect and when the app comes back to the foreground.
   useEffect(() => {
-    hasLoadedFromCloudRef.current = false;
+    loadedRef.current = false;
+    baseRef.current = null;
+    conflictStreakRef.current = 0;
     if (!userId || !supabase) {
       setSyncStatus("offline");
       return;
     }
+
+    // Merge base until the cloud answers: the last version agreed with the
+    // cloud (if this device remembers one for this account), else the cache.
+    baseRef.current = readPersistedBase(userId) ?? { updatedAt: null, state: stateRef.current };
 
     setSyncStatus("loading");
     let cancelled = false;
     let inFlight = false;
     let attempt = 0;
     let retryTimer: number | undefined;
-    // What this device had when it last agreed with the cloud (its cache at sign-in).
-    const base: PortfolioState = stateRef.current;
 
     const tryLoad = async () => {
-      if (cancelled || inFlight || hasLoadedFromCloudRef.current) return;
+      if (cancelled || inFlight || loadedRef.current) return;
       inFlight = true;
       attempt++;
       window.clearTimeout(retryTimer);
@@ -85,29 +275,17 @@ export function useCloudSync(
         if (error) throw error;
 
         if (data?.state && Object.keys(data.state).length > 0) {
-          // Cloud has a saved portfolio → it wins, keeping anything ADDED on
-          // this device since sign-in (e.g. captured while the cloud was down).
-          const cloud: PortfolioState = { ...INITIAL_STATE, ...data.state };
-          setState(prev => {
-            const { state: merged, keptLocalAdditions, droppedLocalEdits } = mergeLocalAdditions(base, prev, cloud);
-            if (keptLocalAdditions || droppedLocalEdits) {
-              console.warn(`[Sync] Fusión con la nube: ${keptLocalAdditions} agregado(s) en este dispositivo se conservan; ${droppedLocalEdits} edición(es) local(es) descartadas.`);
-            }
-            return { ...merged, currentDateOffsetDays: prev.currentDateOffsetDays };
-          });
+          // Cloud has a portfolio → it wins, keeping what this device added
+          // since it last agreed with the cloud (e.g. captured offline).
+          adoptCloud(userId, data.state, data.updated_at ?? null);
         } else {
-          // Cloud is empty → push whatever we have locally up (first-time setup)
-          const { error: upsertErr } = await supabase!.from("portfolios").upsert({
-            user_id: userId,
-            state: stateRef.current
-          });
-          if (upsertErr) throw upsertErr;
+          // Cloud empty (or no row yet) → this device's copy gets uploaded.
+          setBase(userId, data?.updated_at ?? null, normalize({}));
         }
-
-        if (data?.updated_at) lastUpdatedAtRef.current = new Date(data.updated_at).getTime();
-        hasLoadedFromCloudRef.current = true;
-        setSyncStatus("synced");
+        loadedRef.current = true;
+        setSyncStatus(isDirty() ? "syncing" : "synced");
         setLastSyncedAt(new Date());
+        scheduleSave(userId); // only writes if there's really something new
       } catch (e: any) {
         if (cancelled) return;
         // Exponential backoff: 2s, 4s, 8s, 16s, then every 30s.
@@ -120,85 +298,73 @@ export function useCloudSync(
       }
     };
 
-    const retryNow = () => {
-      if (!cancelled && !hasLoadedFromCloudRef.current) void tryLoad();
+    // (1.6) Back to foreground / network back: finish the first read, or re-read the cloud.
+    const wakeUp = () => {
+      if (cancelled) return;
+      if (!loadedRef.current) void tryLoad();
+      else void refresh(userId);
     };
     const onVisible = () => {
-      if (document.visibilityState === "visible") retryNow();
+      if (document.visibilityState === "visible") wakeUp();
     };
-    window.addEventListener("online", retryNow);
+    window.addEventListener("online", wakeUp);
     document.addEventListener("visibilitychange", onVisible);
     void tryLoad();
 
     return () => {
       cancelled = true;
       window.clearTimeout(retryTimer);
-      window.removeEventListener("online", retryNow);
+      window.clearTimeout(saveTimerRef.current);
+      window.clearTimeout(retryTimerRef.current);
+      saveTimerRef.current = undefined;
+      window.removeEventListener("online", wakeUp);
       document.removeEventListener("visibilitychange", onVisible);
     };
   }, [userId]);
 
-  // (1.5) Subscribe to Realtime changes — auto-update when another device writes
+  // ------------------------------------------- (1.5) realtime from other devices
   useEffect(() => {
     if (!userId || !supabase) return;
     console.log("[Realtime] Setting up subscription for user", userId);
+    let subscribedBefore = false;
 
     const channel = supabase
       .channel(`portfolio-${userId}`)
       .on(
         "postgres_changes",
-        {
-          event: "*", // INSERT or UPDATE
-          schema: "public",
-          table: "portfolios",
-          filter: `user_id=eq.${userId}`
-        },
+        { event: "*", schema: "public", table: "portfolios", filter: `user_id=eq.${userId}` },
         (payload: any) => {
-          console.log("[Realtime] Event received:", payload?.eventType, payload?.new?.updated_at);
           const incoming = payload?.new?.state;
-          if (!incoming) {
-            console.log("[Realtime] No state in payload, ignoring");
-            return;
-          }
-          // Until the initial read succeeds, the merge in (1) owns reconciliation:
-          // applying a push here would silently drop things captured offline.
-          if (!hasLoadedFromCloudRef.current) {
+          const version: string | null = payload?.new?.updated_at ?? null;
+          console.log("[Realtime] Event received:", payload?.eventType, version);
+          if (!incoming) return;
+          // Until the first read succeeds, (1) owns reconciliation.
+          if (!loadedRef.current) {
             console.log("[Realtime] Initial cloud read pending, ignoring push");
             return;
           }
-          // Ignore stale pushes (delayed echoes or a device that was behind):
-          // only apply state strictly newer than what we've already got.
-          const incomingTs = payload?.new?.updated_at ? new Date(payload.new.updated_at).getTime() : 0;
-          if (incomingTs && incomingTs <= lastUpdatedAtRef.current) {
-            console.log("[Realtime] Ignoring stale/echo push (not newer than local)");
-            return;
-          }
-          setState(prev => {
-            // Compare without `currentDateOffsetDays` (that's device-local for the time machine)
-            const stripOffset = (s: any) => {
-              const { currentDateOffsetDays, ...rest } = s || {};
-              return JSON.stringify(rest);
-            };
-            if (stripOffset(prev) === stripOffset(incoming)) {
-              console.log("[Realtime] State unchanged, skipping (echo from this device)");
-              return prev;
+          void enqueue(async () => {
+            if (userRef.current !== userId) return;
+            // Ignore echoes of our own saves and anything not newer than our base.
+            if (versionMs(version) <= versionMs(baseRef.current?.updatedAt)) {
+              console.log("[Realtime] Ignoring stale/echo push (not newer than local)");
+              return;
             }
             console.log("[Realtime] Applying remote state change");
-            applyingRealtimeRef.current = true;
-            return {
-              ...INITIAL_STATE,
-              ...incoming,
-              currentDateOffsetDays: prev.currentDateOffsetDays // keep local time machine
-            };
+            adoptCloud(userId, incoming, version);
+            setLastSyncedAt(new Date());
+            setSyncStatus(s => (s === "error" ? s : "synced"));
           });
-          if (incomingTs) lastUpdatedAtRef.current = incomingTs;
-          setLastSyncedAt(new Date(payload.new.updated_at || Date.now()));
-          setSyncStatus("synced");
         }
       )
       .subscribe((status: string, err?: Error) => {
         console.log("[Realtime] Subscription status:", status);
         if (err) console.error("[Realtime] Subscription error:", err);
+        if (status === "SUBSCRIBED") {
+          // A RE-subscription means we may have missed pushes while disconnected.
+          if (subscribedBefore && loadedRef.current) void refresh(userId);
+          subscribedBefore = true;
+        }
       });
 
     return () => {
@@ -207,74 +373,44 @@ export function useCloudSync(
     };
   }, [userId]);
 
-  // (2) On every state change: write to localStorage (always) + debounced upsert to cloud (if signed in)
+  // ------------------------------------- (2) every change: cache + conditional save
   useEffect(() => {
     try {
       localStorage.setItem(PORTFOLIO_STORAGE_KEY, JSON.stringify(state));
     } catch (e) {
       console.error("Could not write portfolio state to localStorage:", e);
     }
-
-    if (!userId || !supabase || !hasLoadedFromCloudRef.current) return;
-
-    // Skip cloud write if this state update came from a Realtime push
-    if (applyingRealtimeRef.current) {
-      applyingRealtimeRef.current = false;
-      return;
-    }
-
-    if (cloudWriteTimerRef.current) window.clearTimeout(cloudWriteTimerRef.current);
+    if (!userId || !supabase || !loadedRef.current) return;
+    if (!isDirty()) return; // e.g. we just adopted the cloud copy: nothing to send back
     setSyncStatus("syncing");
-    // 150ms debounce: fast enough that user can't refresh between action and write,
-    // slow enough to batch micro-rapid updates into a single Supabase call.
-    cloudWriteTimerRef.current = window.setTimeout(async () => {
-      try {
-        const { data: up, error } = await supabase
-          .from("portfolios")
-          .upsert({ user_id: userId, state })
-          .select("updated_at")
-          .maybeSingle();
-        if (error) throw error;
-        // Advance our watermark so the Realtime echo of THIS write is ignored.
-        if (up?.updated_at) lastUpdatedAtRef.current = new Date(up.updated_at).getTime();
-        setSyncStatus("synced");
-        setLastSyncedAt(new Date());
-      } catch (e: any) {
-        console.error("Supabase sync failed:", e?.message || e);
-        setSyncStatus("error");
-      }
-    }, 150);
+    // Short debounce: batches rapid updates into one save.
+    scheduleSave(userId);
   }, [state, userId]);
 
-  // Safety net: if the user refreshes/closes the tab DURING a pending write,
-  // flush the localStorage version to Supabase synchronously via fetch+keepalive.
-  // This catches the edge case where someone hits Ctrl+R extremely fast after an action.
+  // ------------------- (3) hide/close: send an UNSAVED change with fetch+keepalive
   useEffect(() => {
     if (!userId || !supabase) return;
     const handler = () => {
-      if (!cloudWriteTimerRef.current) return;
-      // Same safety rule as (1): never upload before the cloud copy was read.
-      if (!hasLoadedFromCloudRef.current) return;
-      window.clearTimeout(cloudWriteTimerRef.current);
-      cloudWriteTimerRef.current = null;
+      // Never upload before the first cloud read, and only if there's really something unsaved.
+      if (!loadedRef.current || !baseRef.current || !isDirty()) return;
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = undefined;
       try {
-        const stateRaw = localStorage.getItem(PORTFOLIO_STORAGE_KEY);
-        if (!stateRaw) return;
-        const sessionRaw = Object.keys(localStorage).find(k => k.startsWith("sb-") && k.endsWith("-auth-token"));
-        if (!sessionRaw) return;
-        const session = JSON.parse(localStorage.getItem(sessionRaw) || "null");
-        const accessToken = session?.access_token;
+        const sessionKey = Object.keys(localStorage).find(k => k.startsWith("sb-") && k.endsWith("-auth-token"));
+        if (!sessionKey) return;
+        const accessToken = JSON.parse(localStorage.getItem(sessionKey) || "null")?.access_token;
         if (!accessToken) return;
-        const url = `${import.meta.env.VITE_SUPABASE_URL}/rest/v1/portfolios`;
-        fetch(url, {
+        // Same conditional save as always: if another device saved meanwhile,
+        // the server refuses and the change stays on this device, to be merged
+        // on next open (the base is remembered in localStorage).
+        fetch(`${import.meta.env.VITE_SUPABASE_URL}/rest/v1/rpc/save_portfolio`, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
-            "apikey": import.meta.env.VITE_SUPABASE_ANON_KEY,
-            "Authorization": `Bearer ${accessToken}`,
-            "Prefer": "resolution=merge-duplicates"
+            apikey: import.meta.env.VITE_SUPABASE_ANON_KEY,
+            Authorization: `Bearer ${accessToken}`
           },
-          body: JSON.stringify({ user_id: userId, state: JSON.parse(stateRaw) }),
+          body: JSON.stringify({ p_state: stateRef.current, p_base_updated_at: baseRef.current.updatedAt }),
           keepalive: true
         }).catch(() => {});
       } catch {
@@ -282,10 +418,10 @@ export function useCloudSync(
       }
     };
     // iOS Safari/PWA does NOT reliably fire `beforeunload`. `pagehide` and
-    // `visibilitychange`→hidden DO fire when the app is backgrounded or closed,
-    // so we flush any pending write there too. Without this, an expense added
-    // right before switching apps never reaches the cloud and "disappears".
-    const onHide = () => { if (document.visibilityState === "hidden") handler(); };
+    // `visibilitychange`→hidden DO fire when the app is backgrounded or closed.
+    const onHide = () => {
+      if (document.visibilityState === "hidden") handler();
+    };
     window.addEventListener("beforeunload", handler);
     window.addEventListener("pagehide", handler);
     document.addEventListener("visibilitychange", onHide);
@@ -296,5 +432,5 @@ export function useCloudSync(
     };
   }, [userId]);
 
-  return { syncStatus, lastSyncedAt };
+  return { syncStatus, lastSyncedAt, syncNotice, dismissSyncNotice: () => setSyncNotice(null) };
 }
