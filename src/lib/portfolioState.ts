@@ -1,0 +1,215 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Shape of the persisted portfolio, its empty/demo presets and the device cache.
+ */
+
+import { FinancialInstrument, InstrumentType, BitcoinPurchase, CustomAsset, CustomAssetPurchase, CreditCard, CreditCardExpense, Transaction, UserProfile } from "../types";
+
+/** localStorage key of the on-device copy of the portfolio. */
+export const PORTFOLIO_STORAGE_KEY = "portfolio_state_v3";
+
+export interface PortfolioState {
+  instruments: FinancialInstrument[];
+  btcPurchases: BitcoinPurchase[];
+  customAssets?: CustomAsset[]; // Made optional/nullable for localStorage backwards compatibility
+  customAssetPurchases?: CustomAssetPurchase[];
+  creditCards: CreditCard[];
+  cardExpenses: CreditCardExpense[];
+  transactions: Transaction[];
+  currentDateOffsetDays: number; // For "time travel" simulation!
+  userProfile?: UserProfile; // onboarding answers (optional)
+}
+
+// Empty starting point for brand-new users (and local-only first run).
+export const EMPTY_STATE: PortfolioState = {
+  instruments: [],
+  btcPurchases: [],
+  customAssets: [],
+  customAssetPurchases: [],
+  creditCards: [],
+  cardExpenses: [],
+  transactions: [],
+  currentDateOffsetDays: 0
+};
+
+// Demo data — loaded only when the user taps "Cargar ejemplo" / "Reset demo".
+export const DEMO_STATE: PortfolioState = {
+  instruments: [
+    {
+      id: "inst-nu-turbo",
+      name: "Nu Caja Turbo",
+      type: InstrumentType.DAILY_COMPOUND,
+      initialBalance: 20226.75,
+      currentBalance: 20226.75,
+      annualRate: 13.0,
+      createdDate: "2026-05-22"
+    },
+    {
+      id: "inst-nu-quinela",
+      name: "Nu Quiniela Primates",
+      type: InstrumentType.DAILY_COMPOUND,
+      initialBalance: 2041.74,
+      currentBalance: 2041.74,
+      annualRate: 6.5,
+      createdDate: "2026-05-22"
+    },
+    {
+      id: "inst-revolut",
+      name: "Revolut",
+      type: InstrumentType.DAILY_COMPOUND,
+      initialBalance: 25561.10,
+      currentBalance: 25561.10,
+      annualRate: 15.0, // Base display rate. Tiered math handled in calculateAccruedStateOfInstrument.
+      createdDate: "2026-05-22"
+    }
+  ],
+  btcPurchases: [
+    {
+      id: "btc-order-1",
+      date: "2026-02-09",
+      montoMXN: 1648.34,
+      cantidadBTC: 0.00139100,
+      purchasePricePerBTC: 1185000
+    },
+    {
+      id: "btc-order-2",
+      date: "2026-02-09",
+      montoMXN: 1230.74,
+      cantidadBTC: 0.00104300,
+      purchasePricePerBTC: 1180000
+    },
+    {
+      id: "btc-order-3",
+      date: "2026-02-09",
+      montoMXN: 1120.00,
+      cantidadBTC: 0.00100000,
+      purchasePricePerBTC: 1120000
+    }
+  ],
+  creditCards: [
+    {
+      id: "cc-bbva-azul",
+      name: "BBVA Azul",
+      creditLimit: 14100,
+      cutoffDay: 1,
+      paymentDueDay: 21,
+      currentBalance: 0
+    },
+    {
+      id: "cc-nu",
+      name: "Nu Card",
+      creditLimit: 8000,
+      cutoffDay: 16,
+      paymentDueDay: 26,
+      currentBalance: 0
+    },
+    {
+      id: "cc-plata",
+      name: "Plata Card",
+      creditLimit: 10000,
+      cutoffDay: 9,
+      paymentDueDay: 9, // cutoffDay is 9th and has 1 month to pay (runs to 9th next month)
+      currentBalance: 0
+    },
+    {
+      id: "cc-revolut",
+      name: "Revolut básica",
+      creditLimit: 15000,
+      cutoffDay: 12,
+      paymentDueDay: 2, // e.g. 2nd of following month (payment window around 20 days)
+      currentBalance: 0
+    }
+  ],
+  cardExpenses: [
+    {
+      id: "ccex-bbva-1",
+      cardId: "cc-bbva-azul",
+      concept: "Saldo utilizado BBVA Azul",
+      amount: 2071.99,
+      date: "2026-05-18"
+    },
+    {
+      id: "ccex-nu-1",
+      cardId: "cc-nu",
+      concept: "Saldo utilizado Nu Card",
+      amount: 802.00,
+      date: "2026-05-18"
+    },
+    {
+      id: "ccex-plata-1",
+      cardId: "cc-plata",
+      concept: "Saldo utilizado Plata Card",
+      amount: 11.48,
+      date: "2026-05-18"
+    },
+    {
+      id: "ccex-revolut-1",
+      cardId: "cc-revolut",
+      concept: "Suscripción Claude AI ($20 USD)",
+      amount: 346.42,
+      date: "2026-05-12"
+    }
+  ],
+  transactions: [],
+  customAssets: [
+    {
+      id: "asset-spy-sp500",
+      name: "S&P 500 Index Fund (SPY)",
+      symbol: "SPY",
+      type: "Índice",
+      livePriceMxn: 11180.50,
+      livePriceUsd: 554.20
+    },
+    {
+      id: "asset-aapl-apple",
+      name: "Apple Inc. Acciones",
+      symbol: "AAPL",
+      type: "Acción",
+      livePriceMxn: 3615.00,
+      livePriceUsd: 178.50
+    },
+    {
+      id: "asset-nvda-nvidia",
+      name: "NVIDIA Corp. Acciones",
+      symbol: "NVDA",
+      type: "Acción",
+      livePriceMxn: 1912.40,
+      livePriceUsd: 94.40
+    }
+  ],
+  customAssetPurchases: [],
+  currentDateOffsetDays: 0 // Allows adjusting date dynamically to simulate future compound accumulation!
+};
+
+// New users / local-only first run start EMPTY. Demo is opt-in.
+export const INITIAL_STATE: PortfolioState = EMPTY_STATE;
+
+/** Reads the on-device copy of the portfolio (normalizing old shapes), or the initial state. */
+export function loadCachedPortfolioState(): PortfolioState {
+  try {
+    const stored = localStorage.getItem(PORTFOLIO_STORAGE_KEY);
+    if (stored) {
+      const parsed = JSON.parse(stored);
+      // Ensure standard fields look right
+      if (parsed.instruments && parsed.creditCards) {
+        if (!parsed.customAssets) {
+          parsed.customAssets = INITIAL_STATE.customAssets;
+        }
+        if (parsed.customAssetPurchases) {
+          // Force filtering of default demo purchase IDs so they immediately disappear for existing sessions
+          parsed.customAssetPurchases = parsed.customAssetPurchases.filter(
+            (p: any) => p.id !== "buyinst-spy-1" && p.id !== "buyinst-aapl-1"
+          );
+        } else {
+          parsed.customAssetPurchases = [];
+        }
+        return parsed;
+      }
+    }
+  } catch (e) {
+    console.warn("Could not read portfolio state, using defaults:", e);
+  }
+  return INITIAL_STATE;
+}
