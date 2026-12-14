@@ -335,3 +335,49 @@ describe("usePortfolioState · guardado y tiempo real", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("usePortfolioState · precios en vivo (ticket 04)", () => {
+  const asset = { id: "ca-voo", name: "Vanguard S&P", symbol: "VOO", type: "ETF", livePriceMxn: 10000, livePriceUsd: 500 };
+  const buy = { id: "cap-1", assetId: "ca-voo", date: "2026-12-01", montoMXN: 20000, cantidadUnits: 2, purchasePricePerUnit: 10000 };
+  const valuation = (r: any) => r.current.getComputedBalances(new Date(2026, 11, 14)).totalCustomAssetsValuationMxn;
+
+  it("un precio nuevo cambia el valor en pantalla pero NO escribe en la nube ni en el portafolio guardado", async () => {
+    fake.db.row = { state: baseState({ customAssets: [asset], customAssetPurchases: [buy] }), updated_at: "2026-01-01T00:00:00Z" };
+    const { result } = renderHook(() => usePortfolioState(USER));
+    await waitFor(() => expect(result.current.syncStatus).toBe("synced"));
+    expect(valuation(result)).toBe(20000);
+    await sleep(250); // dejar pasar cualquier escritura posterior a la carga
+    const writesBefore = fake.db.upserts.length;
+
+    for (let i = 1; i <= 5; i++) {
+      act(() => result.current.updateCustomAssetPrices({ VOO: { mxn: 10000 + i * 100, usd: 500 + i } }));
+    }
+    await sleep(400);
+    expect(valuation(result)).toBe(2 * 10500); // same math, new price
+    expect(result.current.state.customAssets![0].livePriceMxn).toBe(10500);
+    expect(fake.db.upserts.length).toBe(writesBefore);
+    // the saved portfolio keeps its own (old) price; the live one is device-only
+    expect(JSON.parse(localStorage.getItem(KEY)!).customAssets[0].livePriceMxn).toBe(10000);
+    expect(JSON.parse(localStorage.getItem("live_prices_v1")!).VOO).toEqual({ mxn: 10500, usd: 505 });
+  });
+
+  it("al abrir, muestra el último precio conocido del dispositivo; sin él, el precio guardado en el portafolio", () => {
+    localStorage.setItem(KEY, JSON.stringify(baseState({ customAssets: [asset], customAssetPurchases: [buy] })));
+    const fresh = renderHook(() => usePortfolioState(null));
+    expect(valuation(fresh.result)).toBe(20000); // portfolio's stored price as fallback (old portfolios keep working)
+    fresh.unmount();
+
+    localStorage.setItem("live_prices_v1", JSON.stringify({ VOO: { mxn: 11000, usd: 550 } }));
+    const { result } = renderHook(() => usePortfolioState(null));
+    expect(valuation(result)).toBe(22000);
+  });
+
+  it("un precio repetido no genera ningún cambio de estado", () => {
+    localStorage.setItem(KEY, JSON.stringify(baseState({ customAssets: [asset] })));
+    const { result } = renderHook(() => usePortfolioState(null));
+    act(() => result.current.updateCustomAssetPrices({ VOO: { mxn: 11000, usd: 550 } }));
+    const s1 = result.current.state;
+    act(() => result.current.updateCustomAssetPrices({ VOO: { mxn: 11000, usd: 550 } }));
+    expect(result.current.state).toBe(s1);
+  });
+});

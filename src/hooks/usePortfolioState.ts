@@ -3,10 +3,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { FinancialInstrument, InstrumentType, BitcoinPurchase, CustomAsset, CustomAssetPurchase, CreditCard, CreditCardExpense, Transaction, UserProfile } from "../types";
 import { EMPTY_STATE, DEMO_STATE, loadCachedPortfolioState, type PortfolioState } from "../lib/portfolioState";
 import { useCloudSync } from "./useCloudSync";
+import { applyLivePrices, loadLivePrices, mergeLivePrices, saveLivePrices, type LivePrices } from "../lib/livePrices";
 import { todayLocalYmd } from "../lib/dates";
 
 export type { SyncStatus } from "./useCloudSync";
@@ -20,10 +21,19 @@ function parseLocalDate(yyyymmdd: string): Date {
 }
 
 export function usePortfolioState(userId: string | null = null) {
-  const [state, setState] = useState<PortfolioState>(loadCachedPortfolioState);
+  // `persisted` is what gets saved and synced. `state` is what the app sees:
+  // the same portfolio priced with live (device-only) market prices.
+  const [persisted, setState] = useState<PortfolioState>(loadCachedPortfolioState);
+  const [livePrices, setLivePrices] = useState<LivePrices>(loadLivePrices);
+  const state = useMemo(() => applyLivePrices(persisted, livePrices), [persisted, livePrices]);
 
-  // === Supabase sync (see useCloudSync) ===
-  const { syncStatus, lastSyncedAt } = useCloudSync(userId, state, setState);
+  // === Supabase sync (see useCloudSync) — live prices never reach it ===
+  const { syncStatus, lastSyncedAt } = useCloudSync(userId, persisted, setState);
+
+  // Keep the last known prices on this device so the app opens with them.
+  useEffect(() => {
+    saveLivePrices(livePrices);
+  }, [livePrices]);
 
   // Load the demo dataset (opt-in, for exploring the app). Keeps the user's profile.
   const resetToDemo = () => {
@@ -372,25 +382,10 @@ export function usePortfolioState(userId: string | null = null) {
     }));
   };
 
-  const updateCustomAssetPrices = (pricesMap: { [symbol: string]: { mxn: number; usd: number } }) => {
-    setState(prev => {
-      const updatedAssets = (prev.customAssets || []).map(asset => {
-        const match = pricesMap[asset.symbol];
-        if (match) {
-          return {
-            ...asset,
-            livePriceMxn: match.mxn,
-            livePriceUsd: match.usd
-          };
-        }
-        return asset;
-      });
-      return {
-        ...prev,
-        customAssets: updatedAssets
-      };
-    });
-  };
+  // Live market prices: device-only, never written into the synced portfolio (ticket 04).
+  const updateCustomAssetPrices = useCallback((pricesMap: LivePrices) => {
+    setLivePrices(prev => mergeLivePrices(prev, pricesMap));
+  }, []);
 
   // HELPERS FOR DYNAMICS & CAPITALIZATION
   // Calculates exactly what has been earned for compound interest daily
