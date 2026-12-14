@@ -24,10 +24,10 @@
  *  (3)   hide/close: if (and only if) there is an unsaved change, send it with fetch+keepalive
  */
 
-import { useState, useEffect, useRef, type Dispatch, type SetStateAction } from "react";
+import { useState, useEffect, useMemo, useRef, type Dispatch, type SetStateAction } from "react";
 import { supabase } from "../lib/supabase";
 import { INITIAL_STATE, PORTFOLIO_STORAGE_KEY, type PortfolioState } from "../lib/portfolioState";
-import { mergeLocalAdditions } from "../lib/mergePortfolio";
+import { mergeWithCloud } from "../lib/mergePortfolio";
 
 /**
  * offline  – not signed in (device-only mode)
@@ -81,10 +81,20 @@ export function useCloudSync(
   userId: string | null,
   state: PortfolioState,
   setState: Dispatch<SetStateAction<PortfolioState>>
-): { syncStatus: SyncStatus; lastSyncedAt: Date | null; syncNotice: string | null; dismissSyncNotice: () => void } {
+): {
+  syncStatus: SyncStatus;
+  lastSyncedAt: Date | null;
+  /** This device has changes the cloud doesn't have yet (survives closing the app). */
+  hasPendingChanges: boolean;
+  /** Retry right now (first read, re-read + save). */
+  syncNow: () => void;
+  syncNotice: string | null;
+  dismissSyncNotice: () => void;
+} {
   const [syncStatus, setSyncStatus] = useState<SyncStatus>("offline");
   const [lastSyncedAt, setLastSyncedAt] = useState<Date | null>(null);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [baseTick, setBaseTick] = useState(0); // re-render when the base changes
 
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -98,12 +108,14 @@ export function useCloudSync(
   const queueRef = useRef<Promise<void>>(Promise.resolve());
   const conflictStreakRef = useRef(0);
   const warnedLegacyRef = useRef(false);
+  const wakeUpRef = useRef<(() => void) | null>(null);
 
   // ---------------------------------------------------------------- helpers
   const isDirty = () => !!baseRef.current && !sameContent(stateRef.current, baseRef.current.state);
 
   const setBase = (uid: string, updatedAt: string | null, s: PortfolioState) => {
     baseRef.current = { updatedAt, state: s };
+    setBaseTick(t => t + 1);
     try {
       localStorage.setItem(SYNC_BASE_STORAGE_KEY, JSON.stringify({ userId: uid, updatedAt, state: s }));
     } catch {
@@ -125,15 +137,15 @@ export function useCloudSync(
   const adoptCloud = (uid: string, cloudRaw: any, updatedAt: string | null) => {
     const cloud = normalize(cloudRaw);
     const mergeBase = baseRef.current?.state ?? stateRef.current;
-    const preview = mergeLocalAdditions(mergeBase, stateRef.current, cloud);
-    if (preview.keptLocalAdditions || preview.droppedLocalEdits) {
+    const preview = mergeWithCloud(mergeBase, stateRef.current, cloud);
+    if (preview.keptLocalAdditions || preview.keptLocalEdits || preview.droppedLocalEdits) {
       console.warn(
-        `[Sync] Fusión con la nube: ${preview.keptLocalAdditions} agregado(s) de este dispositivo se conservan; ` +
-          `${preview.droppedLocalEdits} edición(es) local(es) descartadas.`
+        `[Sync] Fusión con la nube: se conservan ${preview.keptLocalAdditions} agregado(s) y ` +
+          `${preview.keptLocalEdits} cambio(s) de este dispositivo; ${preview.droppedLocalEdits} conflicto(s) (ganó la nube).`
       );
     }
     setState(prev => {
-      const { state: merged } = mergeLocalAdditions(mergeBase, prev, cloud);
+      const { state: merged } = mergeWithCloud(mergeBase, prev, cloud);
       return { ...merged, currentDateOffsetDays: prev.currentDateOffsetDays };
     });
     setBase(uid, updatedAt, cloud);
@@ -252,6 +264,7 @@ export function useCloudSync(
     // Merge base until the cloud answers: the last version agreed with the
     // cloud (if this device remembers one for this account), else the cache.
     baseRef.current = readPersistedBase(userId) ?? { updatedAt: null, state: stateRef.current };
+    setBaseTick(t => t + 1); // so "pending changes" reflects the remembered base right away
 
     setSyncStatus("loading");
     let cancelled = false;
@@ -299,6 +312,7 @@ export function useCloudSync(
     };
 
     // (1.6) Back to foreground / network back: finish the first read, or re-read the cloud.
+    // Also used by "Sincronizar ahora" (skips the backoff wait: tryLoad resets its timer).
     const wakeUp = () => {
       if (cancelled) return;
       if (!loadedRef.current) void tryLoad();
@@ -307,12 +321,14 @@ export function useCloudSync(
     const onVisible = () => {
       if (document.visibilityState === "visible") wakeUp();
     };
+    wakeUpRef.current = wakeUp;
     window.addEventListener("online", wakeUp);
     document.addEventListener("visibilitychange", onVisible);
     void tryLoad();
 
     return () => {
       cancelled = true;
+      wakeUpRef.current = null;
       window.clearTimeout(retryTimer);
       window.clearTimeout(saveTimerRef.current);
       window.clearTimeout(retryTimerRef.current);
@@ -432,5 +448,18 @@ export function useCloudSync(
     };
   }, [userId]);
 
-  return { syncStatus, lastSyncedAt, syncNotice, dismissSyncNotice: () => setSyncNotice(null) };
+  const hasPendingChanges = useMemo(
+    () => !!userId && !!baseRef.current && !sameContent(state, baseRef.current.state),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [state, baseTick, userId]
+  );
+
+  return {
+    syncStatus,
+    lastSyncedAt,
+    hasPendingChanges,
+    syncNow: () => wakeUpRef.current?.(),
+    syncNotice,
+    dismissSyncNotice: () => setSyncNotice(null)
+  };
 }

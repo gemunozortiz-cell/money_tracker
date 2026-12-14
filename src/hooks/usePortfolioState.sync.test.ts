@@ -16,6 +16,7 @@ const fake = vi.hoisted(() => {
     row: null as null | { state: any; updated_at: string },
     failSelect: false,
     rpcMissing: false,
+    failRpc: false,
     upserts: [] as any[],
     rpcCalls: [] as any[],
     clock: Date.UTC(2026, 0, 1),
@@ -56,6 +57,7 @@ const fake = vi.hoisted(() => {
     async rpc(name: string, args: any) {
       if (name !== "save_portfolio") throw new Error("rpc no simulado: " + name);
       db.rpcCalls.push(structuredClone(args));
+      if (db.failRpc) return { data: null, error: { message: "TypeError: Failed to fetch" } };
       if (db.rpcMissing) return { data: null, error: { code: "PGRST202", message: "Could not find the function public.save_portfolio" } };
       const { p_state, p_base_updated_at } = args;
       if (!db.row) {
@@ -98,6 +100,7 @@ const fake = vi.hoisted(() => {
       db.row = null;
       db.failSelect = false;
       db.rpcMissing = false;
+      db.failRpc = false;
       db.rpcCalls = [];
       db.upserts = [];
       db.clock = Date.UTC(2026, 0, 1);
@@ -510,5 +513,94 @@ describe("usePortfolioState · guardado seguro entre dispositivos (ticket 05)", 
     await waitFor(() => expect(fake.db.upserts).toHaveLength(1));
     expect(fake.db.row!.state.instruments).toHaveLength(2);
     await waitFor(() => expect(result.current.syncStatus).toBe("synced"));
+  });
+});
+
+describe("usePortfolioState · cambios pendientes que no se pierden (ticket 06)", () => {
+  const V1 = "2026-01-01T00:00:00Z";
+  const cloud = () => baseState({ instruments: [inst("nube")] });
+  async function open() {
+    const hook = renderHook(() => usePortfolioState(USER));
+    await waitFor(() => expect(hook.result.current.syncStatus).toBe("synced"));
+    await sleep(250);
+    return hook;
+  }
+
+  it("guardado fallido → 'pendiente'; cerrar y reabrir con red → el gasto llega a la nube", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    fake.db.row = { state: cloud(), updated_at: V1 };
+    const first = await open();
+    expect(first.result.current.hasPendingChanges).toBe(false);
+
+    fake.db.failRpc = true; // sin señal
+    act(() => first.result.current.addInstrument("Capturada sin red", 10, 500));
+    await waitFor(() => expect(first.result.current.syncStatus).toBe("error"));
+    expect(first.result.current.hasPendingChanges).toBe(true);
+    expect(fake.db.row!.state.instruments).toHaveLength(1);
+    first.unmount(); // se cierra la app
+
+    fake.db.failRpc = false; // vuelve la señal; la app se reabre
+    const { result } = renderHook(() => usePortfolioState(USER));
+    await waitFor(() => expect(fake.db.row!.state.instruments.map((i: any) => i.name)).toEqual(["nube", "Capturada sin red"]));
+    await waitFor(() => expect(result.current.hasPendingChanges).toBe(false));
+    expect(result.current.syncStatus).toBe("synced");
+  });
+
+  it("al reabrir, una EDICIÓN pendiente se conserva si la nube no cambió (no gana la nube a ciegas)", async () => {
+    const agreed = cloud();
+    localStorage.setItem("portfolio_sync_base_v1", JSON.stringify({ userId: USER, updatedAt: V1, state: agreed }));
+    localStorage.setItem(KEY, JSON.stringify(baseState({ instruments: [{ ...inst("nube"), name: "Renombrada sin red" }] })));
+    fake.db.row = { state: agreed, updated_at: V1 };
+    const { result } = renderHook(() => usePortfolioState(USER));
+    await waitFor(() => expect(fake.db.row!.state.instruments[0].name).toBe("Renombrada sin red"));
+    expect(result.current.state.instruments[0].name).toBe("Renombrada sin red");
+    expect(result.current.syncNotice).toBeNull();
+  });
+
+  it("'Sincronizar ahora' reintenta de inmediato (sin esperar)", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    fake.db.row = { state: cloud(), updated_at: V1 };
+    const { result } = await open();
+    fake.db.failRpc = true;
+    act(() => result.current.addInstrument("Caja", 10, 1));
+    await waitFor(() => expect(result.current.syncStatus).toBe("error"));
+    fake.db.failRpc = false;
+    act(() => result.current.syncNow());
+    await waitFor(() => expect(result.current.hasPendingChanges).toBe(false), { timeout: 2000 });
+    expect(fake.db.row!.state.instruments).toHaveLength(2);
+  });
+
+  it("al volver la conexión se reintenta solo", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    fake.db.row = { state: cloud(), updated_at: V1 };
+    const { result } = await open();
+    fake.db.failRpc = true;
+    act(() => result.current.addInstrument("Caja", 10, 1));
+    await waitFor(() => expect(result.current.syncStatus).toBe("error"));
+    fake.db.failRpc = false;
+    act(() => {
+      window.dispatchEvent(new Event("online"));
+    });
+    await waitFor(() => expect(fake.db.row!.state.instruments).toHaveLength(2), { timeout: 2000 });
+  });
+
+  it("al reabrir SIN red con un cambio pendiente de antes, se muestra como pendiente", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    localStorage.setItem("portfolio_sync_base_v1", JSON.stringify({ userId: USER, updatedAt: V1, state: cloud() }));
+    localStorage.setItem(KEY, JSON.stringify(baseState({ instruments: [inst("nube"), inst("pendiente")] })));
+    fake.db.failSelect = true;
+    const { result } = renderHook(() => usePortfolioState(USER));
+    await waitFor(() => expect(result.current.syncStatus).toBe("retrying"));
+    expect(result.current.hasPendingChanges).toBe(true);
+  });
+
+  it("si la primera lectura falla y capturo algo, se marca pendiente", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    fake.db.failSelect = true;
+    const { result } = renderHook(() => usePortfolioState(USER));
+    await waitFor(() => expect(result.current.syncStatus).toBe("retrying"));
+    expect(result.current.hasPendingChanges).toBe(false);
+    act(() => result.current.addInstrument("Caja", 10, 1));
+    expect(result.current.hasPendingChanges).toBe(true);
   });
 });

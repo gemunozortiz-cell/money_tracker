@@ -23,7 +23,7 @@ import { OnboardingWizard } from "./components/OnboardingWizard";
 import { getPushState, subscribeToPush, unsubscribeFromPush } from "./lib/push";
 import {
   PiggyBank, PlusCircle, Zap, RotateCcw, Settings, X,
-  Download, Upload, Trash2, LogOut, Cloud, CloudOff, Loader2 as Spinner, CheckCircle2, AlertCircle, Sparkles, Bell, ChevronRight
+  Download, Upload, Trash2, LogOut, Cloud, CloudOff, Loader2 as Spinner, CheckCircle2, AlertCircle, Sparkles, Bell, ChevronRight, RefreshCw
 } from "lucide-react";
 
 const REMINDER_LOCAL_HOUR = 21; // 9:00 PM local
@@ -64,6 +64,8 @@ export default function App() {
     updateCustomAssetPrices,
     syncStatus,
     lastSyncedAt,
+    hasPendingChanges,
+    syncNow,
     syncNotice,
     dismissSyncNotice
   } = usePortfolioState(user?.id || null);
@@ -484,8 +486,23 @@ export default function App() {
             </div>
           </div>
           <div className="flex items-center gap-1">
+            {/* Unsaved changes on this device + manual retry (ticket 06) */}
+            {authConfigured && user && hasPendingChanges && (syncStatus === "error" || syncStatus === "retrying") && (
+              <button
+                type="button"
+                onClick={syncNow}
+                className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-amber-500/15 border border-amber-400/30 text-left hover:bg-amber-500/25 transition-colors"
+                title="Hay cambios en este dispositivo que aún no están en la nube. No se pierden: se suben solos al reconectar. Toca para intentarlo ahora."
+              >
+                <RefreshCw className="w-3.5 h-3.5 text-amber-400 flex-shrink-0" />
+                <span className="leading-tight">
+                  <span className="block text-[10px] font-bold text-amber-300">Pendiente de subir</span>
+                  <span className="block text-[9px] font-semibold text-amber-200/80 underline">Sincronizar ahora</span>
+                </span>
+              </button>
+            )}
             {/* Sync status indicator */}
-            {authConfigured && user && (
+            {authConfigured && user && !(hasPendingChanges && (syncStatus === "error" || syncStatus === "retrying")) && (
               <span
                 className="flex items-center gap-1 px-2 py-1 rounded-lg text-[10px] font-bold"
                 title={
@@ -493,7 +510,7 @@ export default function App() {
                   syncStatus === "syncing" ? "Guardando en la nube..." :
                   syncStatus === "loading" ? "Cargando desde la nube..." :
                   syncStatus === "retrying" ? "Sin conexión con la nube, reintentando… Lo que registres se guarda en este dispositivo y se sube al reconectar." :
-                  syncStatus === "error" ? "Error de sincronización" :
+                  syncStatus === "error" ? "No se pudo guardar en la nube; se reintenta solo" :
                   "Modo local"
                 }
               >
