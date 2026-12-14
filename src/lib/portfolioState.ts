@@ -262,3 +262,73 @@ export function loadCachedPortfolioState(userId: string | null | undefined): Por
   }
   return INITIAL_STATE;
 }
+
+// ------------------------------------------------------------------ backups
+const LIST_FIELDS = [
+  "instruments",
+  "btcPurchases",
+  "customAssets",
+  "customAssetPurchases",
+  "creditCards",
+  "cardExpenses",
+  "transactions"
+] as const;
+
+/** Counts shown before replacing the portfolio (import, restore). */
+export function summarizePortfolio(s: Partial<PortfolioState> | null | undefined) {
+  const n = (v: unknown) => (Array.isArray(v) ? v.length : 0);
+  return {
+    cuentas: n(s?.instruments),
+    tarjetas: n(s?.creditCards),
+    gastos: n(s?.cardExpenses),
+    movimientos: n(s?.transactions),
+    inversiones: n(s?.btcPurchases) + n(s?.customAssetPurchases)
+  };
+}
+
+export function describeSummary(x: ReturnType<typeof summarizePortfolio>): string {
+  const part = (v: number, one: string, many: string) => `${v} ${v === 1 ? one : many}`;
+  return [
+    part(x.cuentas, "cuenta", "cuentas"),
+    part(x.tarjetas, "tarjeta", "tarjetas"),
+    part(x.gastos, "gasto", "gastos"),
+    part(x.movimientos, "movimiento", "movimientos"),
+    part(x.inversiones, "compra de inversión", "compras de inversión")
+  ].join(" · ");
+}
+
+/** True if the portfolio has anything the user entered (not just an empty shell). */
+export function hasAnyData(s: Partial<PortfolioState> | null | undefined): boolean {
+  return LIST_FIELDS.some(k => Array.isArray(s?.[k]) && (s![k] as unknown[]).length > 0);
+}
+
+/**
+ * Reads an exported backup (the JSON from "Exportar JSON"). Throws an Error
+ * with a message for the user if the file isn't a valid backup.
+ */
+export function parseBackup(text: string): PortfolioState {
+  let raw: any;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    throw new Error("El archivo no es un respaldo: no es un JSON válido.");
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("El archivo no es un respaldo de esta app.");
+  }
+  if (!Array.isArray(raw.instruments) || !Array.isArray(raw.creditCards)) {
+    throw new Error("El archivo no es un respaldo de esta app (le faltan las cuentas o las tarjetas).");
+  }
+  const out: any = { ...EMPTY_STATE };
+  for (const k of LIST_FIELDS) {
+    if (raw[k] === undefined || raw[k] === null) continue;
+    if (!Array.isArray(raw[k])) throw new Error(`El respaldo está dañado: "${k}" no es una lista.`);
+    if (raw[k].some((it: any) => !it || typeof it !== "object" || typeof it.id !== "string" || !it.id)) {
+      throw new Error(`El respaldo está dañado: hay elementos sin identificador en "${k}".`);
+    }
+    out[k] = raw[k];
+  }
+  if (raw.userProfile && typeof raw.userProfile === "object") out.userProfile = raw.userProfile;
+  out.currentDateOffsetDays = 0;
+  return out as PortfolioState;
+}

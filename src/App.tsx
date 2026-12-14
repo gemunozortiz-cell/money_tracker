@@ -21,7 +21,8 @@ import { CustomInvestmentsTracker } from "./components/CustomInvestmentsTracker"
 import { MarketsAndNews } from "./components/MarketsAndNews";
 import { OnboardingWizard } from "./components/OnboardingWizard";
 import { getPushState, subscribeToPush, unsubscribeFromPush } from "./lib/push";
-import { cacheKeyFor, clearDeviceCopy } from "./lib/portfolioState";
+import { clearDeviceCopy, describeSummary, hasAnyData, parseBackup, summarizePortfolio } from "./lib/portfolioState";
+import { VersionHistory } from "./components/VersionHistory";
 import {
   PiggyBank, PlusCircle, Zap, RotateCcw, Settings, X,
   Download, Upload, Trash2, LogOut, Cloud, CloudOff, Loader2 as Spinner, CheckCircle2, AlertCircle, Sparkles, Bell, ChevronRight, RefreshCw
@@ -39,6 +40,9 @@ export default function App() {
     setTimeOffset,
     resetToDemo,
     clearAllData,
+    importBackup,
+    restoreVersion,
+    listVersions,
     getHistoricalNetWorth,
     addInstrument,
     addCashAccount,
@@ -224,6 +228,23 @@ export default function App() {
   const [optimizationToast, setOptimizationToast] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [importError, setImportError] = useState<string>("");
+  // Whole-portfolio actions (import, clear, demo, restore): one at a time, with a result message.
+  const [dataBusy, setDataBusy] = useState(false);
+  const [dataMsg, setDataMsg] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
+  const signedIn = authConfigured && !!user;
+  const runDataAction = async (action: () => Promise<void>, okText: string) => {
+    setDataBusy(true);
+    setDataMsg(null);
+    try {
+      await action();
+      setDataMsg({ kind: "ok", text: okText });
+    } catch (e: any) {
+      setDataMsg({ kind: "error", text: e?.message || "No se pudo completar." });
+    } finally {
+      setDataBusy(false);
+    }
+  };
+  const UNDO_HINT = "Antes se guarda una copia de lo que tienes ahora: puedes deshacerlo desde “Restaurar versión”.";
   // Push notifications state
   const [pushSubscribed, setPushSubscribed] = useState(false);
   const [pushSupported, setPushSupported] = useState(true);
@@ -419,24 +440,26 @@ export default function App() {
     URL.revokeObjectURL(url);
   };
 
-  const handleImport = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
     setImportError("");
-    const file = e.target.files?.[0];
+    setDataMsg(null);
+    const input = e.target;
+    const file = input.files?.[0];
+    input.value = ""; // allow choosing the same file again
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = ev => {
-      try {
-        const parsed = JSON.parse(String(ev.target?.result || "{}"));
-        if (!parsed.instruments || !parsed.creditCards) {
-          throw new Error("Archivo no parece un respaldo válido.");
-        }
-        localStorage.setItem(cacheKeyFor(user?.id), JSON.stringify(parsed));
-        window.location.reload();
-      } catch (err: any) {
-        setImportError(err?.message || "No se pudo leer el archivo.");
-      }
-    };
-    reader.readAsText(file);
+    let backup;
+    try {
+      backup = parseBackup(await file.text());
+    } catch (err: any) {
+      setImportError(err?.message || "No se pudo leer el archivo.");
+      return;
+    }
+    const resumen = describeSummary(summarizePortfolio(backup));
+    const msg =
+      `¿Reemplazar TODO tu portafolio por este respaldo?\n\n${file.name}\n${resumen}\n\n` +
+      (signedIn ? `Se guardará en la nube y llegará a todos tus dispositivos. ${UNDO_HINT}` : "Lo que tienes ahora en este dispositivo se reemplaza.");
+    if (!confirm(msg)) return;
+    await runDataAction(() => importBackup(backup), `Listo: se importó el respaldo (${resumen}).`);
   };
 
   // FX fluctuation indicator vs. baseline (~17.5)
@@ -677,12 +700,37 @@ export default function App() {
                 <label className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 cursor-pointer">
                   <Upload className="w-3.5 h-3.5" />
                   Importar JSON
-                  <input type="file" accept="application/json" className="hidden" onChange={handleImport} />
+                  <input type="file" accept="application/json,.json" className="hidden" disabled={dataBusy} onChange={handleImport} />
                 </label>
               </div>
               {importError && <p className="text-[10px] text-rose-400 mt-2">{importError}</p>}
-              <p className="text-[10px] text-slate-500 mt-2">Tus datos viven solo en este dispositivo. Exporta antes de borrar el caché del navegador.</p>
+              <p className="text-[10px] text-slate-500 mt-2">
+                {signedIn
+                  ? "Tu portafolio se guarda en la nube y en tus dispositivos. Exporta un respaldo de vez en cuando para tener también una copia fuera de la app."
+                  : "Tus datos viven solo en este dispositivo. Exporta antes de borrar el caché del navegador."}
+              </p>
             </div>
+
+            {signedIn && (
+              <VersionHistory
+                listVersions={listVersions}
+                restoreVersion={restoreVersion}
+                onRestored={text => setDataMsg({ kind: "ok", text })}
+              />
+            )}
+
+            {dataMsg && (
+              <p
+                role="status"
+                className={`text-[11px] font-bold rounded-lg px-3 py-2 border ${
+                  dataMsg.kind === "ok"
+                    ? "text-emerald-300 bg-emerald-500/10 border-emerald-500/30"
+                    : "text-rose-300 bg-rose-500/10 border-rose-500/30"
+                }`}
+              >
+                {dataMsg.text}
+              </p>
+            )}
 
             {authConfigured && user && (
               <div>
@@ -723,23 +771,37 @@ export default function App() {
 
             <div>
               <h4 className="text-[10px] uppercase font-extrabold text-slate-400 tracking-widest mb-2">Datos</h4>
-              <div className="grid grid-cols-2 gap-2">
+              <div className={`grid gap-2 ${hasAnyData(state) ? "grid-cols-1" : "grid-cols-2"}`}>
+                {!hasAnyData(state) && (
+                  <button
+                    disabled={dataBusy}
+                    onClick={() => {
+                      if (confirm("¿Cargar datos de ejemplo? Verás cuentas y tarjetas de muestra para explorar la app."))
+                        void runDataAction(resetToDemo, "Listo: se cargaron los datos de ejemplo.");
+                    }}
+                    className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold bg-white/5 hover:bg-white/10 text-slate-200 border border-white/10 disabled:opacity-60"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    Cargar ejemplo
+                  </button>
+                )}
                 <button
-                  onClick={() => { if (confirm("¿Cargar datos de ejemplo? Reemplazará lo que tengas ahora con cuentas y tarjetas de muestra para explorar.")) { resetToDemo(); setShowSettings(false); } }}
-                  className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold bg-white/5 hover:bg-white/10 text-slate-200 border border-white/10"
+                  disabled={dataBusy}
+                  onClick={() => {
+                    const msg = signedIn
+                      ? `¿Borrar TODO tu portafolio en todos tus dispositivos?\n\n${UNDO_HINT}`
+                      : "¿Borrar TODO? Esta acción no se puede deshacer.";
+                    if (confirm(msg)) void runDataAction(clearAllData, "Listo: se borró todo." + (signedIn ? " Puedes recuperarlo desde “Restaurar versión”." : ""));
+                  }}
+                  className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/30 disabled:opacity-60"
                 >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  Cargar ejemplo
-                </button>
-                <button
-                  onClick={() => { if (confirm("¿Borrar TODO? Esta acción no se puede deshacer.")) { clearAllData(); setShowSettings(false); } }}
-                  className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/30"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
+                  {dataBusy ? <Spinner className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
                   Limpiar todo
                 </button>
               </div>
-              <p className="text-[10px] text-slate-500 mt-2">Empiezas con todo vacío. Usa "Cargar ejemplo" solo si quieres ver cómo se ve la app con datos de muestra.</p>
+              {!hasAnyData(state) && (
+                <p className="text-[10px] text-slate-500 mt-2">Empiezas con todo vacío. Usa "Cargar ejemplo" solo si quieres ver cómo se ve la app con datos de muestra.</p>
+              )}
             </div>
             </div>
           </div>

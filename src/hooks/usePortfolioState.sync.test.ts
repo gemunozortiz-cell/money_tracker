@@ -19,6 +19,8 @@ const fake = vi.hoisted(() => {
     failRpc: false,
     upserts: [] as any[],
     rpcCalls: [] as any[],
+    history: [] as { id: number; state: any; reason: string; saved_at: string }[],
+    restoreSqlMissing: false,
     clock: Date.UTC(2026, 0, 1),
   };
   let realtimeHandler: ((payload: any) => void) | null = null;
@@ -55,6 +57,41 @@ const fake = vi.hoisted(() => {
     },
     // Same contract as supabase/02_guardado_condicional.sql
     async rpc(name: string, args: any) {
+      // Same contract as supabase/03_restaurar_y_reemplazar.sql (and 01's snapshot)
+      const missing = (n: string) => ({ data: null, error: { code: "PGRST202", message: "Could not find the function public." + n } });
+      const keep = (reason: string) => {
+        if (db.row && Object.keys(db.row.state || {}).length) {
+          db.history.unshift({ id: db.history.length + 1, state: structuredClone(db.row.state), reason, saved_at: new Date(db.clock).toISOString() });
+        }
+      };
+      if (name === "snapshot_portfolio") {
+        db.rpcCalls.push({ name, ...args });
+        keep(args.p_reason);
+        return { data: db.history.length, error: null };
+      }
+      if (name === "replace_portfolio") {
+        db.rpcCalls.push({ name, ...structuredClone(args) });
+        if (db.restoreSqlMissing) return missing(name);
+        if (db.failRpc) return { data: null, error: { message: "TypeError: Failed to fetch" } };
+        keep(args.p_reason);
+        const ts = nextVersion();
+        db.row = { state: structuredClone(args.p_state), updated_at: ts };
+        return { data: { updated_at: ts }, error: null };
+      }
+      if (name === "restore_portfolio_version") {
+        db.rpcCalls.push({ name, ...args });
+        if (db.restoreSqlMissing) return missing(name);
+        const h = db.history.find(x => x.id === args.p_id);
+        if (!h) return { data: null, error: { message: "restore_portfolio_version: versión no encontrada" } };
+        keep("restaurar");
+        const ts = nextVersion();
+        db.row = { state: structuredClone(h.state), updated_at: ts };
+        return { data: { updated_at: ts, state: structuredClone(h.state) }, error: null };
+      }
+      if (name === "list_portfolio_versions") {
+        if (db.restoreSqlMissing) return missing(name);
+        return { data: db.history.map(h => ({ id: h.id, saved_at: h.saved_at, reason: h.reason, cuentas: h.state.instruments?.length ?? 0, tarjetas: 0, gastos: 0, movimientos: 0, inversiones: 0 })), error: null };
+      }
       if (name !== "save_portfolio") throw new Error("rpc no simulado: " + name);
       db.rpcCalls.push(structuredClone(args));
       if (db.failRpc) return { data: null, error: { message: "TypeError: Failed to fetch" } };
@@ -103,6 +140,8 @@ const fake = vi.hoisted(() => {
       db.failRpc = false;
       db.rpcCalls = [];
       db.upserts = [];
+      db.history = [];
+      db.restoreSqlMissing = false;
       db.clock = Date.UTC(2026, 0, 1);
       realtimeHandler = null;
       subscribeCb = null;
@@ -678,5 +717,95 @@ describe("usePortfolioState · copia del dispositivo separada por cuenta (ticket
     expect(localStorage.getItem(BKEY)).toBeNull();
     expect(localStorage.getItem("live_prices_v1")).toBeNull();
     expect(localStorage.getItem("portfolio_state_v3:user-2")).toBe("{}"); // otras cuentas no se tocan
+  });
+});
+
+describe("usePortfolioState · importar, limpiar, ejemplo y restaurar versión (ticket 08)", () => {
+  const V1 = "2026-01-01T00:00:00.000Z";
+  const open = async (instruments: string[]) => {
+    fake.db.row = { state: baseState({ instruments: instruments.map(inst) }), updated_at: V1 };
+    const hook = renderHook(() => usePortfolioState(USER));
+    await waitFor(() => expect(hook.result.current.syncStatus).toBe("synced"));
+    return hook;
+  };
+  const ids = (r: any) => r.current.state.instruments.map((i: any) => i.id);
+
+  it("importar con sesión reemplaza la nube, guarda antes una copia y no la pisa después", async () => {
+    const { result } = await open(["mio-1", "mio-2"]);
+    await act(() => result.current.importBackup(baseState({ instruments: [inst("del-respaldo")] }) as any));
+    expect(ids(result)).toEqual(["del-respaldo"]);
+    expect(fake.db.row!.state.instruments.map((i: any) => i.id)).toEqual(["del-respaldo"]);
+    expect(fake.db.history[0]).toMatchObject({ reason: "importar" });
+    expect(fake.db.history[0].state.instruments).toHaveLength(2);
+    await sleep(300);
+    expect(fake.db.rpcCalls.filter(c => !c.name)).toHaveLength(0); // no extra save afterwards
+    expect(result.current.hasPendingChanges).toBe(false);
+    expect(result.current.syncStatus).toBe("synced");
+    expect(JSON.parse(localStorage.getItem(UKEY)!).instruments[0].id).toBe("del-respaldo");
+  });
+
+  it("antes de reemplazar sube lo pendiente, para que la copia lo incluya", async () => {
+    const { result } = await open(["mio"]);
+    act(() => result.current.addInstrument("Recién agregada", 10, 1));
+    await act(() => result.current.clearAllData());
+    expect(fake.db.history[0].reason).toBe("limpiar");
+    expect(fake.db.history[0].state.instruments.map((i: any) => i.name)).toContain("Recién agregada");
+    expect(result.current.state.instruments).toEqual([]);
+    expect(fake.db.row!.state.instruments).toEqual([]);
+  });
+
+  it("restaurar una versión vuelve a ella en la nube y se puede deshacer", async () => {
+    const { result } = await open(["original"]);
+    await act(() => result.current.clearAllData());
+    const versions = await result.current.listVersions();
+    expect(versions[0]).toMatchObject({ reason: "limpiar", cuentas: 1 });
+    await act(() => result.current.restoreVersion(versions[0].id));
+    expect(ids(result)).toEqual(["original"]);
+    expect(fake.db.row!.state.instruments.map((i: any) => i.id)).toEqual(["original"]);
+    const after = await result.current.listVersions();
+    expect(after[0]).toMatchObject({ reason: "restaurar", cuentas: 0 }); // the empty one, to undo
+    await sleep(300);
+    expect(result.current.hasPendingChanges).toBe(false);
+  });
+
+  it("otro dispositivo sin cambios propios recibe la versión importada tal cual", async () => {
+    const { result } = await open(["a", "b"]);
+    fake.push({ eventType: "UPDATE", new: { state: baseState({ instruments: [inst("importado")] }), updated_at: "2026-01-01T00:10:00.000Z" } });
+    await waitFor(() => expect(ids(result)).toEqual(["importado"]));
+  });
+
+  it("sin conexión con la nube no reemplaza nada y lo dice", async () => {
+    fake.db.failSelect = true;
+    localStorage.setItem(UKEY, JSON.stringify(baseState({ instruments: [inst("en-el-dispositivo")] })));
+    const { result } = renderHook(() => usePortfolioState(USER));
+    await waitFor(() => expect(result.current.syncStatus).toBe("retrying"));
+    await expect(result.current.clearAllData()).rejects.toThrow(/conexión con la nube/);
+    expect(ids(result)).toEqual(["en-el-dispositivo"]);
+    expect(fake.db.row).toBeNull();
+  });
+
+  it("si la nube rechaza el reemplazo, no se cambia nada", async () => {
+    const { result } = await open(["mio"]);
+    fake.db.failRpc = true;
+    await expect(result.current.resetToDemo()).rejects.toThrow();
+    expect(ids(result)).toEqual(["mio"]);
+    expect(fake.db.row!.state.instruments.map((i: any) => i.id)).toEqual(["mio"]);
+  });
+
+  it("si falta el SQL 03: importar guarda la copia con la función del 01 y sube con el guardado normal", async () => {
+    const { result } = await open(["mio"]);
+    fake.db.restoreSqlMissing = true;
+    await act(() => result.current.importBackup(baseState({ instruments: [inst("nuevo")] }) as any));
+    expect(fake.db.history[0].reason).toBe("importar");
+    await waitFor(() => expect(fake.db.row!.state.instruments.map((i: any) => i.id)).toEqual(["nuevo"]));
+    await expect(result.current.listVersions()).rejects.toThrow(/03_restaurar/);
+  });
+
+  it("modo sin cuenta: importar solo cambia el dispositivo", async () => {
+    const { result } = renderHook(() => usePortfolioState(null));
+    await act(() => result.current.importBackup(baseState({ instruments: [inst("local")] }) as any));
+    expect(ids(result)).toEqual(["local"]);
+    expect(JSON.parse(localStorage.getItem(KEY)!).instruments[0].id).toBe("local");
+    expect(fake.db.rpcCalls).toHaveLength(0);
   });
 });

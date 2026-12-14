@@ -10,7 +10,7 @@ import { useCloudSync } from "./useCloudSync";
 import { applyLivePrices, loadLivePrices, mergeLivePrices, saveLivePrices, type LivePrices } from "../lib/livePrices";
 import { todayLocalYmd } from "../lib/dates";
 
-export type { SyncStatus } from "./useCloudSync";
+export type { SyncStatus, PortfolioVersion } from "./useCloudSync";
 export type { PortfolioState } from "../lib/portfolioState";
 
 // Parse YYYY-MM-DD as LOCAL midnight. Avoids the trap where `new Date("2026-05-22")`
@@ -39,21 +39,33 @@ export function usePortfolioState(userId: string | null | undefined) {
   const state = useMemo(() => applyLivePrices(persisted, livePrices), [persisted, livePrices]);
 
   // === Supabase sync (see useCloudSync) — live prices never reach it ===
-  const { syncStatus, lastSyncedAt, hasPendingChanges, syncNow, syncNotice, dismissSyncNotice } = useCloudSync(userId, persisted, setState);
+  const {
+    syncStatus,
+    lastSyncedAt,
+    hasPendingChanges,
+    syncNow,
+    syncNotice,
+    dismissSyncNotice,
+    replacePortfolio,
+    restoreVersion,
+    listVersions
+  } = useCloudSync(userId, persisted, setState);
 
   // Keep the last known prices on this device so the app opens with them.
   useEffect(() => {
     saveLivePrices(livePrices);
   }, [livePrices]);
 
+  // Whole-portfolio replacements. Signed in, each one first saves a copy of the
+  // current version to the cloud history (undo from "Restaurar versión").
   // Load the demo dataset (opt-in, for exploring the app). Keeps the user's profile.
-  const resetToDemo = () => {
-    setState(prev => ({ ...DEMO_STATE, userProfile: prev.userProfile }));
-  };
+  const resetToDemo = () => replacePortfolio({ ...DEMO_STATE, userProfile: persisted.userProfile }, "ejemplo");
 
-  const clearAllData = () => {
-    setState(prev => ({ ...EMPTY_STATE, userProfile: prev.userProfile }));
-  };
+  const clearAllData = () => replacePortfolio({ ...EMPTY_STATE, userProfile: persisted.userProfile }, "limpiar");
+
+  /** Replace everything with a validated backup (see parseBackup). */
+  const importBackup = (backup: PortfolioState) =>
+    replacePortfolio({ ...backup, userProfile: backup.userProfile ?? persisted.userProfile }, "importar");
 
   // Modify Simulated Time Offset
   const setTimeOffset = (days: number) => {
@@ -707,6 +719,9 @@ export function usePortfolioState(userId: string | null | undefined) {
     setTimeOffset,
     resetToDemo,
     clearAllData,
+    importBackup,
+    restoreVersion,
+    listVersions,
     addInstrument,
     addCashAccount,
     updateInstrumentDetails,

@@ -39,6 +39,21 @@ import { mergeWithCloud } from "../lib/mergePortfolio";
  */
 export type SyncStatus = "offline" | "loading" | "retrying" | "syncing" | "synced" | "error";
 
+/** One copy in the cloud history (Supabase portfolios_history), with a summary. */
+export type PortfolioVersion = {
+  id: number;
+  saved_at: string;
+  reason: string;
+  cuentas: number;
+  tarjetas: number;
+  gastos: number;
+  movimientos: number;
+  inversiones: number;
+};
+
+export const MISSING_RESTORE_SQL =
+  "Falta instalar en Supabase el archivo supabase/03_restaurar_y_reemplazar.sql.";
+
 export { SYNC_BASE_STORAGE_KEY };
 export const CONFLICT_NOTICE = "Tu último cambio no se guardó porque se actualizó desde otro dispositivo.";
 
@@ -89,6 +104,14 @@ export function useCloudSync(
   syncNow: () => void;
   syncNotice: string | null;
   dismissSyncNotice: () => void;
+  /**
+   * Replace the WHOLE portfolio (import, clear, demo). Signed in: a copy of the
+   * current cloud version is saved to the history first, in the same step.
+   */
+  replacePortfolio: (next: PortfolioState, reason: string) => Promise<void>;
+  /** Go back to a copy from the cloud history (the current one is saved first). */
+  restoreVersion: (id: number) => Promise<void>;
+  listVersions: () => Promise<PortfolioVersion[]>;
 } {
   const [syncStatus, setSyncStatus] = useState<SyncStatus>("offline");
   const [lastSyncedAt, setLastSyncedAt] = useState<Date | null>(null);
@@ -224,6 +247,76 @@ export function useCloudSync(
       setSyncStatus("error");
       scheduleRetry(uid);
     }
+  };
+
+  /** Run a whole-portfolio replacement in the queue; the caller gets its outcome. */
+  const runReplacement = (work: (uid: string) => Promise<{ updatedAt: string | null; state: any } | null>) => {
+    const uid = userRef.current;
+    if (uid === undefined) return Promise.reject(new Error("Todavía se está abriendo tu cuenta; intenta en un momento."));
+    return new Promise<void>((resolve, reject) => {
+      void enqueue(async () => {
+        try {
+          if (userRef.current !== uid) throw new Error("Cambió la cuenta; no se hizo nada.");
+          if (uid && supabase) {
+            if (!loadedRef.current) {
+              throw new Error("Aún no hay conexión con la nube. Intenta de nuevo cuando diga “Sincronizado”.");
+            }
+            // Upload pending changes first, so the copy saved to the history includes them.
+            window.clearTimeout(saveTimerRef.current);
+            saveTimerRef.current = undefined;
+            if (isDirty()) await saveNow(uid);
+          }
+          const done = await work(uid as string);
+          if (userRef.current !== uid) return resolve();
+          if (done) {
+            const next = normalize(done.state);
+            setState(prev => ({ ...next, currentDateOffsetDays: prev.currentDateOffsetDays }));
+            if (uid && supabase && done.updatedAt !== undefined) {
+              window.clearTimeout(saveTimerRef.current);
+              saveTimerRef.current = undefined;
+              setBase(uid, done.updatedAt, next);
+              conflictStreakRef.current = 0;
+              setSyncStatus("synced");
+              setLastSyncedAt(new Date());
+            }
+          }
+          resolve();
+        } catch (e: any) {
+          reject(e instanceof Error ? e : new Error(e?.message || String(e)));
+        }
+      });
+    });
+  };
+
+  const replacePortfolio = (next: PortfolioState, reason: string) =>
+    runReplacement(async uid => {
+      if (!uid || !supabase) return { updatedAt: null, state: next }; // local-only mode
+      const { data, error } = await supabase.rpc("replace_portfolio", { p_state: normalize(next), p_reason: reason });
+      if (!error) return { updatedAt: data?.updated_at ?? null, state: next };
+      if (!isMissingFunction(error)) throw new Error(error.message || "No se pudo guardar en la nube.");
+      // 03 not installed yet: save a copy with the 01 function, then let the
+      // normal conditional save upload the replacement.
+      const snap = await supabase.rpc("snapshot_portfolio", { p_reason: reason });
+      if (snap.error) throw new Error("No se pudo guardar la copia de seguridad previa; no se cambió nada.");
+      const n = normalize(next);
+      setState(prev => ({ ...n, currentDateOffsetDays: prev.currentDateOffsetDays }));
+      scheduleSave(uid);
+      return null;
+    });
+
+  const restoreVersion = (id: number) =>
+    runReplacement(async uid => {
+      if (!uid || !supabase) throw new Error("Restaurar versiones requiere iniciar sesión.");
+      const { data, error } = await supabase.rpc("restore_portfolio_version", { p_id: id });
+      if (error) throw new Error(isMissingFunction(error) ? MISSING_RESTORE_SQL : error.message || "No se pudo restaurar.");
+      return { updatedAt: data?.updated_at ?? null, state: data?.state };
+    });
+
+  const listVersions = async (): Promise<PortfolioVersion[]> => {
+    if (!userRef.current || !supabase) return [];
+    const { data, error } = await supabase.rpc("list_portfolio_versions");
+    if (error) throw new Error(isMissingFunction(error) ? MISSING_RESTORE_SQL : error.message || "No se pudo leer el historial.");
+    return (data as PortfolioVersion[]) || [];
   };
 
   /** Re-read the cloud; adopt it if another device saved since our base. */
@@ -464,6 +557,9 @@ export function useCloudSync(
     hasPendingChanges,
     syncNow: () => wakeUpRef.current?.(),
     syncNotice,
-    dismissSyncNotice: () => setSyncNotice(null)
+    dismissSyncNotice: () => setSyncNotice(null),
+    replacePortfolio,
+    restoreVersion,
+    listVersions
   };
 }
