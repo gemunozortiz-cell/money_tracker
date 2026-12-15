@@ -10,6 +10,7 @@ import dotenv from "dotenv";
 import { GoogleGenAI } from "@google/genai";
 import webpush from "web-push";
 import { createClient } from "@supabase/supabase-js";
+import { createGuard, createIpLimiter, DAILY_LIMIT_MESSAGE } from "./server/guard";
 
 dotenv.config();
 
@@ -37,6 +38,44 @@ const adminSupabase = (SUPABASE_URL && SUPABASE_SERVICE_KEY)
 
 // Secret that protects the cron endpoint from public abuse.
 const CRON_SECRET = process.env.CRON_SECRET || "";
+
+// ============================================================
+// Sessions + daily Gemini limit (see server/guard.ts)
+// Gemini and push endpoints require the user's Supabase session. The user is
+// always taken from the verified token, never from the request body.
+// ============================================================
+const SUPABASE_ANON_KEY = process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY || "";
+const authClient = SUPABASE_URL && (SUPABASE_SERVICE_KEY || SUPABASE_ANON_KEY)
+  ? createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY || SUPABASE_ANON_KEY, {
+      auth: { persistSession: false, autoRefreshToken: false }
+    })
+  : null;
+if (!authClient) {
+  console.warn("[auth] Supabase no configurado en el servidor: Gemini y push quedan SIN exigir sesión (solo para desarrollo local).");
+}
+const envInt = (name: string, fallback: number) => {
+  const n = parseInt(process.env[name] || "", 10);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+};
+const guard = createGuard({
+  authClient,
+  adminClient: adminSupabase,
+  dailyLimit: envInt("GEMINI_DAILY_LIMIT", 30),
+  ownerLimit: envInt("GEMINI_DAILY_LIMIT_OWNER", 200),
+  ownerEmails: (process.env.GEMINI_OWNER_EMAILS || "").split(",")
+});
+const requireUser = guard.requireUser;
+
+/** Counts one Gemini call; answers 429 and returns false when today's limit is used up. */
+async function takeGeminiQuota(res: express.Response): Promise<boolean> {
+  const q = await guard.consumeQuota(res.locals.user ?? null);
+  if (q.allowed) return true;
+  res.status(429).json({ error: DAILY_LIMIT_MESSAGE, errorKind: "daily-limit", used: q.used, limit: q.limit });
+  return false;
+}
+
+// Most expenses a single batch categorisation may carry (the app sends up to 20).
+const MAX_BATCH_ITEMS = 50;
 
 // ============================================================
 // In-memory TTL cache shared by upstream-API endpoints.
@@ -69,15 +108,11 @@ async function fetchWithTimeout(url: string, timeoutMs = 6000, init?: RequestIni
   }
 }
 
-// Per-IP rate limit for Gemini endpoints (tokens cost real money).
-const geminiHits = new Map<string, number[]>();
+// Per-IP rate limit for Gemini endpoints (tokens cost real money). Burst
+// protection only; the real cap is the daily per-account quota.
+const ipLimiter = createIpLimiter();
 function geminiRateLimited(ip: string, maxPerMinute = 25): boolean {
-  const now = Date.now();
-  const windowStart = now - 60_000;
-  const hits = (geminiHits.get(ip) || []).filter(t => t > windowStart);
-  hits.push(now);
-  geminiHits.set(ip, hits);
-  return hits.length > maxPerMinute;
+  return ipLimiter.limited(ip, maxPerMinute);
 }
 
 // ============================================================
@@ -195,7 +230,16 @@ async function startServer() {
   const app = express();
   const PORT = Number(process.env.PORT) || 3000;
 
-  app.use(express.json({ limit: "1mb" }));
+  // Render puts one proxy in front of us: trust it so req.ip is the real client
+  // IP (from X-Forwarded-For) instead of the proxy's.
+  app.set("trust proxy", 1);
+  app.use(express.json({ limit: "256kb" }));
+
+  // Keep the in-memory maps (IP hits, verified tokens, fallback counters) small.
+  setInterval(() => {
+    ipLimiter.sweep();
+    guard.sweep();
+  }, 5 * 60_000).unref();
 
   // ============================================================
   // /api/btc-price — real CoinGecko, honest isLive flag
@@ -593,15 +637,16 @@ async function startServer() {
   // ============================================================
   // /api/financial-advisor — Gemini personalized
   // ============================================================
-  app.post("/api/financial-advisor", async (req, res) => {
+  app.post("/api/financial-advisor", requireUser, async (req, res) => {
     const ip = req.ip || "unknown";
     if (geminiRateLimited(ip)) {
-      return res.status(429).json({ error: "Demasiadas solicitudes. Intenta en un minuto." });
+      return res.status(429).json({ error: "Demasiadas solicitudes. Intenta en un minuto.", errorKind: "ratelimit" });
     }
 
     try {
       const { portfolioData } = req.body;
       if (!portfolioData) return res.status(400).json({ error: "Missing portfolioData" });
+      if (!(await takeGeminiQuota(res))) return;
 
       const ai = getGeminiClient();
 
@@ -660,7 +705,7 @@ Como asesor financiero experto en México:
   // ============================================================
   // /api/market-opportunities — Gemini market commentary with REAL news
   // ============================================================
-  app.post("/api/market-opportunities", async (req, res) => {
+  app.post("/api/market-opportunities", requireUser, async (req, res) => {
     const ip = req.ip || "unknown";
     if (geminiRateLimited(ip)) {
       return res.status(429).json({ error: "Demasiadas solicitudes. Intenta en un minuto.", errorKind: "ratelimit" });
@@ -669,6 +714,7 @@ Como asesor financiero experto en México:
     try {
       const { portfolioData, usdMxn, currentDateOffsetDays } = req.body;
       if (!portfolioData) return res.status(400).json({ error: "Missing portfolioData" });
+      if (!(await takeGeminiQuota(res))) return;
 
       const ai = getGeminiClient();
 
@@ -753,16 +799,23 @@ IMPORTANTE: Si el concepto incluye antro, disco, sauna disco, club nocturno, bar
     return CATEGORY_IDS.includes(clean) ? clean : "otro";
   }
 
-  app.post("/api/categorize-expense", async (req, res) => {
+  app.post("/api/categorize-expense", requireUser, async (req, res) => {
     const ip = req.ip || "unknown";
     if (geminiRateLimited(ip, 30)) {
-      return res.status(429).json({ error: "Demasiadas solicitudes." });
+      return res.status(429).json({ error: "Demasiadas solicitudes.", errorKind: "ratelimit" });
     }
 
     const { concept, items } = req.body || {};
 
-    // BATCH MODE
+    // BATCH MODE — the whole batch counts as ONE call against the daily limit.
     if (Array.isArray(items) && items.length > 0) {
+      if (items.length > MAX_BATCH_ITEMS) {
+        return res.status(400).json({ error: `Máximo ${MAX_BATCH_ITEMS} gastos por lote.` });
+      }
+      if (items.some((it: any) => !it || typeof it.id !== "string" || it.id.length > 100)) {
+        return res.status(400).json({ error: "Lote inválido." });
+      }
+      if (!(await takeGeminiQuota(res))) return;
       try {
         const lines = items.map((it: any, i: number) => `${i + 1}. "${String(it.concept || "").slice(0, 120)}"`).join("\n");
         const prompt = `Categoriza estos gastos. Responde SOLO con una línea por gasto en el formato "N: id-categoria".
@@ -802,6 +855,7 @@ Responde ÚNICAMENTE las líneas "N: id", sin comentar. Si dudas, usa "otro".`;
     if (!concept || typeof concept !== "string") {
       return res.status(400).json({ error: "Missing concept" });
     }
+    if (!(await takeGeminiQuota(res))) return;
 
     try {
       const prompt = `Categoriza este gasto en UNA SOLA palabra-id de la lista.
@@ -832,22 +886,28 @@ Responde SOLO el id (ej. "restaurantes"), sin explicar. Si dudas, usa "otro".`;
     res.json({ key: VAPID_PUBLIC, enabled: PUSH_ENABLED });
   });
 
-  // Save / update a push subscription for a user.
-  // Body: { userId, subscription, reminderHourUtc }
-  app.post("/api/push/subscribe", async (req, res) => {
+  // Save / update a push subscription for the SIGNED-IN user (from the token).
+  // Body: { subscription, reminderHourUtc }  (a userId in the body is ignored)
+  app.post("/api/push/subscribe", requireUser, async (req, res) => {
     if (!PUSH_ENABLED || !adminSupabase) {
       return res.status(503).json({ error: "Push no configurado en el servidor." });
     }
+    const userId = res.locals.user?.id;
+    if (!userId) return res.status(401).json({ error: "Inicia sesión para activar notificaciones.", errorKind: "auth" });
     try {
-      const { userId, subscription, reminderHourUtc } = req.body || {};
-      if (!userId || !subscription?.endpoint) {
-        return res.status(400).json({ error: "Faltan userId o subscription." });
+      const { subscription, reminderHourUtc } = req.body || {};
+      const endpoint = subscription?.endpoint;
+      if (typeof endpoint !== "string" || !/^https:\/\//.test(endpoint) || endpoint.length > 1000) {
+        return res.status(400).json({ error: "Falta subscription." });
       }
+      const hour = Number.isInteger(reminderHourUtc) && reminderHourUtc >= 0 && reminderHourUtc <= 23 ? reminderHourUtc : 3;
+      // A push endpoint belongs to one browser: if another account had it on this
+      // same device, it now goes to the account that just turned notifications on.
       const { error } = await adminSupabase.from("push_subscriptions").upsert({
-        endpoint: subscription.endpoint,
+        endpoint,
         user_id: userId,
         subscription,
-        reminder_hour_utc: reminderHourUtc ?? 3, // default 3am UTC ≈ 9pm MX
+        reminder_hour_utc: hour, // default 3am UTC ≈ 9pm MX
         updated_at: new Date().toISOString()
       }, { onConflict: "endpoint" });
       if (error) throw error;
@@ -857,26 +917,34 @@ Responde SOLO el id (ej. "restaurantes"), sin explicar. Si dudas, usa "otro".`;
     }
   });
 
-  // Remove a subscription (when user turns notifications off).
-  app.post("/api/push/unsubscribe", async (req, res) => {
+  // Remove one of the signed-in user's subscriptions (notifications off).
+  app.post("/api/push/unsubscribe", requireUser, async (req, res) => {
     if (!adminSupabase) return res.status(503).json({ error: "No configurado" });
+    const userId = res.locals.user?.id;
+    if (!userId) return res.status(401).json({ error: "Inicia sesión.", errorKind: "auth" });
     try {
       const { endpoint } = req.body || {};
       if (!endpoint) return res.status(400).json({ error: "Falta endpoint" });
-      await adminSupabase.from("push_subscriptions").delete().eq("endpoint", endpoint);
+      await adminSupabase.from("push_subscriptions").delete().eq("endpoint", endpoint).eq("user_id", userId);
       return res.json({ ok: true });
     } catch (e: any) {
       return res.status(500).json({ error: e?.message });
     }
   });
 
-  // Send a test push to a single subscription right now.
-  app.post("/api/push/test", async (req, res) => {
-    if (!PUSH_ENABLED) return res.status(503).json({ error: "Push no configurado" });
+  // Send a test push to one of the signed-in user's OWN saved subscriptions.
+  // (Not an open relay: the subscription is read from the database, never from the body.)
+  app.post("/api/push/test", requireUser, async (req, res) => {
+    if (!PUSH_ENABLED || !adminSupabase) return res.status(503).json({ error: "Push no configurado" });
+    const userId = res.locals.user?.id;
+    if (!userId) return res.status(401).json({ error: "Inicia sesión.", errorKind: "auth" });
     try {
-      const { subscription } = req.body || {};
-      if (!subscription?.endpoint) return res.status(400).json({ error: "Falta subscription" });
-      await webpush.sendNotification(subscription, JSON.stringify({
+      const endpoint = req.body?.endpoint ?? req.body?.subscription?.endpoint;
+      if (!endpoint) return res.status(400).json({ error: "Falta endpoint" });
+      const { data: row } = await adminSupabase
+        .from("push_subscriptions").select("subscription").eq("endpoint", endpoint).eq("user_id", userId).maybeSingle();
+      if (!row?.subscription) return res.status(404).json({ error: "Esa suscripción no es tuya o no existe." });
+      await webpush.sendNotification(row.subscription, JSON.stringify({
         title: "Control de Portafolio",
         body: "✅ Notificaciones activadas. Te recordaremos registrar tus gastos.",
         url: "/"

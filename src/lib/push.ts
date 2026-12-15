@@ -7,6 +7,8 @@
  * notification permission to be granted from a user gesture.
  */
 
+import { apiPost } from "./api";
+
 function urlBase64ToUint8Array(base64String: string): Uint8Array {
   const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
   const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
@@ -66,22 +68,16 @@ export async function subscribeToPush(userId: string, localHour: number): Promis
     const offsetHours = new Date().getTimezoneOffset() / 60; // e.g. Mexico = +6
     const reminderHourUtc = ((localHour + offsetHours) % 24 + 24) % 24;
 
-    const res = await fetch("/api/push/subscribe", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ userId, subscription: sub, reminderHourUtc: Math.round(reminderHourUtc) }),
-    });
+    // The server takes the user from the session, not from userId.
+    void userId;
+    const res = await apiPost("/api/push/subscribe", { subscription: sub, reminderHourUtc: Math.round(reminderHourUtc) % 24 });
     if (!res.ok) {
       const j = await res.json().catch(() => ({}));
       return { ok: false, error: j.error || "Error al guardar la suscripción." };
     }
 
     // Fire a confirmation test push
-    fetch("/api/push/test", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ subscription: sub }),
-    }).catch(() => {});
+    apiPost("/api/push/test", { endpoint: sub.endpoint }).catch(() => {});
 
     return { ok: true };
   } catch (e: any) {
@@ -94,11 +90,7 @@ export async function unsubscribeFromPush(): Promise<void> {
     const reg = await navigator.serviceWorker.getRegistration();
     const sub = reg ? await reg.pushManager.getSubscription() : null;
     if (sub) {
-      await fetch("/api/push/unsubscribe", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ endpoint: sub.endpoint }),
-      }).catch(() => {});
+      await apiPost("/api/push/unsubscribe", { endpoint: sub.endpoint }).catch(() => {});
       await sub.unsubscribe();
     }
   } catch {

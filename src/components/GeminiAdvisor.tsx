@@ -5,6 +5,7 @@
 
 import { useState } from "react";
 import { Sparkles, Loader2, RefreshCw } from "lucide-react";
+import { apiPost, refusalMessage } from "../lib/api";
 
 interface GeminiAdvisorProps {
   portfolioState: any; // Entire computed portfolio data
@@ -115,13 +116,13 @@ export function GeminiAdvisor({ portfolioState }: GeminiAdvisorProps) {
     }, 2800);
 
     try {
-      const response = await fetch("/api/financial-advisor", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ portfolioData: portfolioState }),
-      });
-      
-      const data = await response.json();
+      const response = await apiPost("/api/financial-advisor", { portfolioData: portfolioState });
+      const data = await response.json().catch(() => ({}));
+      const refused = refusalMessage(response.status, data);
+      if (!response.ok && refused) {
+        setAdvice(`### ⏳ ${refused}`);
+        return;
+      }
       if (data && data.advice) {
         setAdvice(data.advice);
         if (data.isFallback) {

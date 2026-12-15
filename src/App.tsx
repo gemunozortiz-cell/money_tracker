@@ -23,6 +23,7 @@ import { OnboardingWizard } from "./components/OnboardingWizard";
 import { getPushState, subscribeToPush, unsubscribeFromPush } from "./lib/push";
 import { clearDeviceCopy, describeSummary, hasAnyData, parseBackup, summarizePortfolio } from "./lib/portfolioState";
 import { VersionHistory } from "./components/VersionHistory";
+import { apiPost, refusalMessage } from "./lib/api";
 import {
   PiggyBank, PlusCircle, Zap, RotateCcw, Settings, X,
   Download, Upload, Trash2, LogOut, Cloud, CloudOff, Loader2 as Spinner, CheckCircle2, AlertCircle, Sparkles, Bell, ChevronRight, RefreshCw
@@ -133,12 +134,13 @@ export default function App() {
     if (pending.length === 0) return { ok: true, count: 0 };
     pending.forEach(ex => categorizedAttemptedRef.current.add(ex.id));
     try {
-      const r = await fetch("/api/categorize-expense", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ items: pending.map(ex => ({ id: ex.id, concept: ex.concept, amount: ex.amount })) })
-      });
-      const j = await r.json();
+      const r = await apiPost("/api/categorize-expense", { items: pending.map(ex => ({ id: ex.id, concept: ex.concept, amount: ex.amount })) });
+      const j = await r.json().catch(() => ({}));
+      const refused = refusalMessage(r.status, j);
+      if (!r.ok && refused) {
+        pending.forEach(ex => categorizedAttemptedRef.current.delete(ex.id));
+        return { ok: false, error: refused };
+      }
       // Detect Gemini total failure: server returns isFallback=true with everything mapped to "otro".
       // Don't pollute state — let user retry or categorize manually.
       if (j?.isFallback) {
@@ -1175,6 +1177,7 @@ export default function App() {
             </header>
             <GeminiAdvisor portfolioState={compiledPortfolioStateForAI} />
             <MarketsAndNews
+              ownerId={user?.id ?? null}
               portfolioStateForAI={compiledPortfolioStateForAI}
               currentDateOffsetDays={state.currentDateOffsetDays}
               usdMxn={fx.usdMxn}

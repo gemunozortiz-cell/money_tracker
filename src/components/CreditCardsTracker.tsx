@@ -9,6 +9,7 @@ import { CreditCard, CreditCardExpense } from "../types";
 import { EXPENSE_CATEGORIES, getCategory } from "../lib/categories";
 import { todayLocalYmd } from "../lib/dates";
 import { Portal } from "./Portal";
+import { apiPost } from "../lib/api";
 
 interface CreditCardsTrackerProps {
   creditCards: CreditCard[];
@@ -79,13 +80,10 @@ export function CreditCardsTracker({
   const classifyExpense = async (expenseId: string, concept: string, amount: number) => {
     setCategorizingIds(prev => new Set(prev).add(expenseId));
     try {
-      const r = await fetch("/api/categorize-expense", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ concept, amount })
-      });
-      const j = await r.json();
-      if (j?.category) onSetExpenseCategory(expenseId, j.category);
+      const r = await apiPost("/api/categorize-expense", { concept, amount });
+      const j = await r.json().catch(() => ({}));
+      // Limit reached / no session: leave it uncategorized (it can be categorized later or by hand).
+      if (r.ok && j?.category) onSetExpenseCategory(expenseId, j.category);
     } catch {
       onSetExpenseCategory(expenseId, "otro");
     } finally {

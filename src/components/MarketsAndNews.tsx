@@ -3,11 +3,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useState, useEffect } from "react";
+import { useState } from "react";
 import { ArrowUpRight, ArrowDownRight, Cpu, Newspaper, RefreshCw, ExternalLink, Globe } from "lucide-react";
 import { useLiveNews } from "../hooks/useLiveData";
+import { apiPost, refusalMessage } from "../lib/api";
 
 interface MarketsAndNewsProps {
+  /** Whose report this is: the last one is only shown again to the same account. */
+  ownerId: string | null;
   portfolioStateForAI: any;
   currentDateOffsetDays: number;
   usdMxn: number;
@@ -81,8 +84,21 @@ function timeAgo(iso: string): string {
   return `hace ${diffD}d`;
 }
 
-export function MarketsAndNews({ portfolioStateForAI, currentDateOffsetDays, usdMxn, usdFluc, fxIsLive }: MarketsAndNewsProps) {
-  const [aiReport, setAiReport] = useState<string>("");
+// Last Gemini report, kept in memory while the app is open (not on disk), so
+// switching tabs doesn't spend another of the day's AI calls.
+let lastReport: { ownerId: string | null; report: string } | null = null;
+
+const IDLE_REPORT =
+  "### 🤖 Análisis con IA\n\nToca **Actualizar** para que Gemini analice tu portafolio con las noticias de hoy. Cada análisis usa una de tus consultas del día.";
+
+export function MarketsAndNews({ ownerId, portfolioStateForAI, currentDateOffsetDays, usdMxn, usdFluc, fxIsLive }: MarketsAndNewsProps) {
+  const [aiReport, setAiReportState] = useState<string>(() =>
+    lastReport && lastReport.ownerId === ownerId ? lastReport.report : IDLE_REPORT
+  );
+  const setAiReport = (report: string) => {
+    setAiReportState(report);
+    if (report) lastReport = { ownerId, report };
+  };
   const [loadingAi, setLoadingAi] = useState<boolean>(false);
   const { news, isLive: newsIsLive, loading: newsLoading, refresh: refreshNews } = useLiveNews();
 
@@ -90,19 +106,20 @@ export function MarketsAndNews({ portfolioStateForAI, currentDateOffsetDays, usd
     setLoadingAi(true);
     setAiReport("");
     try {
-      const res = await fetch("/api/market-opportunities", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          portfolioData: portfolioStateForAI,
-          usdMxn,
-          currentDateOffsetDays
-        })
+      const res = await apiPost("/api/market-opportunities", {
+        portfolioData: portfolioStateForAI,
+        usdMxn,
+        currentDateOffsetDays
       });
 
       const data = await res.json().catch(() => ({}));
       if (res.ok && data?.report) {
         setAiReport(data.report);
+        return;
+      }
+      const refused = refusalMessage(res.status, data);
+      if (refused) {
+        setAiReport(`### ⏳ ${refused}`);
         return;
       }
 
@@ -136,12 +153,6 @@ No se pudo contactar al backend. Verifica que \`npm run dev\` siga corriendo.
       setLoadingAi(false);
     }
   };
-
-  // Auto-load AI report on mount only
-  useEffect(() => {
-    fetchAiOpportunities();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
 
   return (
     <div className="space-y-5">
