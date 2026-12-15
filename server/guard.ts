@@ -11,6 +11,7 @@
  *    don't reset it; falls back to an in-memory count if that isn't installed.
  */
 
+import { createHash, timingSafeEqual } from "node:crypto";
 import type { Request, Response, NextFunction } from "express";
 import type { SupabaseClient } from "@supabase/supabase-js";
 
@@ -121,6 +122,18 @@ export function createGuard(opts: GuardOptions) {
   }
 
   return { requireUser, consumeQuota, sweep, limitFor };
+}
+
+/**
+ * Constant-time check of a shared secret (cron). False if either side is
+ * missing/empty or the header came repeated. Hashing first makes both sides the
+ * same length, so not even the secret's length leaks through timing.
+ */
+export function secretMatches(given: unknown, expected: string): boolean {
+  if (!expected || typeof given !== "string" || !given) return false;
+  const a = createHash("sha256").update(given).digest();
+  const b = createHash("sha256").update(expected).digest();
+  return timingSafeEqual(a, b);
 }
 
 /** Per-IP sliding-window limiter (burst protection on top of the daily quota). */

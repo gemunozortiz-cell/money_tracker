@@ -1,6 +1,20 @@
 // @vitest-environment node
 import { describe, it, expect, vi } from "vitest";
-import { createGuard, createIpLimiter, mexicoDay, DAILY_LIMIT_MESSAGE } from "./guard";
+import { createGuard, createIpLimiter, mexicoDay, DAILY_LIMIT_MESSAGE, secretMatches } from "./guard";
+
+describe("secreto del cron (ticket 10)", () => {
+  it("solo acepta el secreto exacto", () => {
+    expect(secretMatches("s3cr3t-largo", "s3cr3t-largo")).toBe(true);
+    expect(secretMatches("s3cr3t-larg0", "s3cr3t-largo")).toBe(false);
+    expect(secretMatches("corto", "s3cr3t-largo")).toBe(false);
+  });
+  it("sin secreto configurado, vacío, repetido o ausente → no", () => {
+    expect(secretMatches("", "")).toBe(false);
+    expect(secretMatches("algo", "")).toBe(false);
+    expect(secretMatches(undefined, "s3cr3t")).toBe(false);
+    expect(secretMatches(["s3cr3t", "s3cr3t"], "s3cr3t")).toBe(false);
+  });
+});
 
 const OWNER = "duena@example.test";
 const users: Record<string, { id: string; email: string }> = {

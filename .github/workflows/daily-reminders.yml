@@ -16,9 +16,13 @@ on:
     - cron: "0 2-5 * * *"
   workflow_dispatch: # permite ejecutarlo a mano desde la pestaña Actions
 
+# Permisos mínimos: por defecto el token de GitHub no puede hacer nada.
+permissions: {}
+
 jobs:
   send:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Despertar el servidor (Render free duerme tras 15 min)
         run: |
@@ -32,8 +36,28 @@ jobs:
       - name: Enviar recordatorios
         env:
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        # El secreto va en un header (nunca en la URL, que queda en logs) y se
+        # le pasa a curl desde un archivo temporal, no como argumento visible.
         run: |
+          hdr=$(mktemp)
+          printf 'X-Cron-Secret: %s\n' "$CRON_SECRET" > "$hdr"
           resp=$(curl -sS -X POST --max-time 120 --retry 3 --retry-all-errors --retry-delay 10 \
-            "https://money-tracker-2eil.onrender.com/api/push/send-reminders?secret=${CRON_SECRET}")
+            -H @"$hdr" https://money-tracker-2eil.onrender.com/api/push/send-reminders)
+          rm -f "$hdr"
           echo "Respuesta: $resp"
           echo "$resp" | grep -q '"ok":true' || { echo "El envío falló"; exit 1; }
+
+  # GitHub apaga los workflows programados de un repo público tras 60 días sin
+  # actividad. Volver a "habilitar" este workflow (aunque ya lo esté) reinicia
+  # ese contador, así que los recordatorios no se apagan solos.
+  keepalive:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write # solo para volver a habilitar este mismo workflow
+    steps:
+      - name: Mantener activo el workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/daily-reminders.yml/enable"

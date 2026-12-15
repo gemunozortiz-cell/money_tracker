@@ -10,7 +10,7 @@ import dotenv from "dotenv";
 import { GoogleGenAI } from "@google/genai";
 import webpush from "web-push";
 import { createClient } from "@supabase/supabase-js";
-import { createGuard, createIpLimiter, DAILY_LIMIT_MESSAGE } from "./server/guard";
+import { createGuard, createIpLimiter, DAILY_LIMIT_MESSAGE, secretMatches } from "./server/guard";
 
 dotenv.config();
 
@@ -20,13 +20,12 @@ dotenv.config();
 // ============================================================
 const VAPID_PUBLIC = process.env.VAPID_PUBLIC_KEY || "";
 const VAPID_PRIVATE = process.env.VAPID_PRIVATE_KEY || "";
+// Contact the push services may use about this server (VAPID "subject").
+// Set VAPID_SUBJECT in Render, e.g. "mailto:you@example.com" or an https URL.
+const VAPID_SUBJECT = process.env.VAPID_SUBJECT || "https://money-tracker-2eil.onrender.com";
 const PUSH_ENABLED = !!(VAPID_PUBLIC && VAPID_PRIVATE);
 if (PUSH_ENABLED) {
-  webpush.setVapidDetails(
-    "mailto:gemunozortiz@gmail.com",
-    VAPID_PUBLIC,
-    VAPID_PRIVATE
-  );
+  webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC, VAPID_PRIVATE);
 }
 
 // Server-side Supabase client (service role) to read push subscriptions for the cron.
@@ -969,8 +968,9 @@ Responde SOLO el id (ej. "restaurantes"), sin explicar. Si dudas, usa "otro".`;
   //   force=1  skip the "already sent today" guard — for testing
   app.post("/api/push/send-reminders", async (req, res) => {
     if (!PUSH_ENABLED || !adminSupabase) return res.status(503).json({ error: "Push no configurado" });
-    const secret = req.query.secret || req.headers["x-cron-secret"];
-    if (!CRON_SECRET || secret !== CRON_SECRET) {
+    // The secret travels ONLY in a header (a ?secret= in the URL ends up in logs)
+    // and is compared in constant time.
+    if (!secretMatches(req.headers["x-cron-secret"], CRON_SECRET)) {
       return res.status(401).json({ error: "No autorizado" });
     }
     try {
