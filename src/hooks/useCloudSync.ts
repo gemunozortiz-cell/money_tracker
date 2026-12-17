@@ -28,6 +28,7 @@ import { useState, useEffect, useMemo, useRef, type Dispatch, type SetStateActio
 import { supabase } from "../lib/supabase";
 import { INITIAL_STATE, SYNC_BASE_STORAGE_KEY, baseKeyFor, cacheKeyFor, type PortfolioState } from "../lib/portfolioState";
 import { mergeWithCloud } from "../lib/mergePortfolio";
+import { migratePortfolio } from "../lib/rates";
 
 /**
  * offline  – not signed in (device-only mode)
@@ -59,7 +60,8 @@ export const CONFLICT_NOTICE = "Tu último cambio no se guardó porque se actual
 
 type Base = { updatedAt: string | null; state: PortfolioState };
 
-const normalize = (s: any): PortfolioState => ({ ...INITIAL_STATE, ...(s || {}) });
+// Every portfolio read from the cloud gets the current shape (e.g. rate schedules, lib/rates).
+const normalize = (s: any): PortfolioState => migratePortfolio({ ...INITIAL_STATE, ...(s || {}) });
 
 /** Same portfolio content, ignoring the device-local time machine offset. */
 export function sameContent(a: any, b: any): boolean {
@@ -83,7 +85,7 @@ function readPersistedBase(userId: string): Base | null {
   try {
     const b = JSON.parse(localStorage.getItem(baseKeyFor(userId)) || "null");
     if (b && b.userId === userId && b.state && typeof b.state === "object") {
-      return { updatedAt: b.updatedAt ?? null, state: b.state };
+      return { updatedAt: b.updatedAt ?? null, state: migratePortfolio(b.state) };
     }
   } catch {
     /* ignore */

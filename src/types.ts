@@ -4,6 +4,7 @@
  */
 
 import type { CardPaymentStatus } from "./lib/cardDates";
+import type { RatePeriod } from "./lib/rates";
 
 export enum InstrumentType {
   DAILY_COMPOUND = "DAILY_COMPOUND",
@@ -33,6 +34,9 @@ export interface FinancialInstrument {
   // Example Nu Caja Turbo: balanceCap = 25000, annualRate = 13, excessRate = 0.
   balanceCap?: number;
   excessRate?: number;
+  /** Rate history (lib/rates). When present it is the ONLY source for interest;
+   *  annualRate/balanceCap/excessRate are kept in step for display and older versions. */
+  rateSchedule?: RatePeriod[];
 }
 
 export interface BitcoinPurchase {

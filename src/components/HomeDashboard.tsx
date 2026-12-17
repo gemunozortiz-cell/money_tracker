@@ -29,6 +29,8 @@ interface HomeDashboardProps {
   computedCreditCards: ComputedCreditCard[];
   revolutExcess: number;
   preferredTargetName?: string;
+  surplusSourceName?: string;
+  surplusSourceRate?: number;
   onOptimizeRevolut: () => void;
   onNavigate: (tab: TabId) => void;
   latestNewsTitle?: string;
@@ -44,7 +46,7 @@ export function HomeDashboard(props: HomeDashboardProps) {
     netWorthMxn, totalTasaDiariaMxn, totalInteresesGanadosMxn,
     totalBtcValuationMxn, totalCustomAssetsValuationMxn, totalDeudaTdcMxn,
     btcPriceMxn, btcPriceUsd, btcIsLive, usdMxn, fxIsLive,
-    simulatedDate, computedCreditCards, revolutExcess, preferredTargetName,
+    simulatedDate, computedCreditCards, revolutExcess, preferredTargetName, surplusSourceName, surplusSourceRate,
     onOptimizeRevolut, onNavigate, latestNewsTitle, latestNewsSource,
     totalInstruments, totalCardsCount, historicalSeries, historicalLoading
   } = props;
@@ -80,14 +82,14 @@ export function HomeDashboard(props: HomeDashboardProps) {
       }
     });
 
-    // Revolut excess
+    // Surplus in an account past its best-paying tier
     if (revolutExcess > 100 && preferredTargetName) {
       list.push({
         id: "revolut-excess",
         severity: "medium",
         icon: Zap,
-        title: "Excedente en Revolut detectado",
-        body: `$${revolutExcess.toLocaleString("es-MX", { maximumFractionDigits: 0 })} MXN están al 7% en lugar de irse a ${preferredTargetName} con tasa mayor.`,
+        title: `Excedente en ${surplusSourceName || "tu cuenta"} detectado`,
+        body: `$${revolutExcess.toLocaleString("es-MX", { maximumFractionDigits: 0 })} MXN están al ${surplusSourceRate ?? 0}% en lugar de irse a ${preferredTargetName} con tasa mayor.`,
         action: { label: "Optimizar", tab: "cuentas" }
       });
     }
@@ -105,7 +107,7 @@ export function HomeDashboard(props: HomeDashboardProps) {
     }
 
     return list;
-  }, [computedCreditCards, simulatedDate, revolutExcess, preferredTargetName, totalDeudaTdcMxn, totalTasaDiariaMxn]);
+  }, [computedCreditCards, simulatedDate, revolutExcess, preferredTargetName, surplusSourceName, surplusSourceRate, totalDeudaTdcMxn, totalTasaDiariaMxn]);
 
   const hasOptimization = revolutExcess > 100 && preferredTargetName;
 

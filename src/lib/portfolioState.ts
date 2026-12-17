@@ -6,6 +6,7 @@
  */
 
 import { FinancialInstrument, InstrumentType, BitcoinPurchase, CustomAsset, CustomAssetPurchase, CreditCard, CreditCardExpense, Transaction, UserProfile } from "../types";
+import { migratePortfolio } from "./rates";
 
 /**
  * localStorage keys of the on-device copy of the portfolio.
@@ -82,7 +83,7 @@ export const EMPTY_STATE: PortfolioState = {
 };
 
 // Demo data — loaded only when the user taps "Cargar ejemplo" / "Reset demo".
-export const DEMO_STATE: PortfolioState = {
+const DEMO_STATE_RAW: PortfolioState = {
   instruments: [
     {
       id: "inst-nu-turbo",
@@ -231,6 +232,9 @@ export const DEMO_STATE: PortfolioState = {
 };
 
 // New users / local-only first run start EMPTY. Demo is opt-in.
+// Demo accounts carry their rate schedules like any migrated account (lib/rates).
+export const DEMO_STATE: PortfolioState = migratePortfolio(DEMO_STATE_RAW);
+
 export const INITIAL_STATE: PortfolioState = EMPTY_STATE;
 
 /** Reads this account's on-device copy (normalizing old shapes), or the initial state. */
@@ -254,7 +258,7 @@ export function loadCachedPortfolioState(userId: string | null | undefined): Por
         } else {
           parsed.customAssetPurchases = [];
         }
-        return parsed;
+        return migratePortfolio(parsed); // old accounts get their rate schedule
       }
     }
   } catch (e) {
@@ -330,5 +334,5 @@ export function parseBackup(text: string): PortfolioState {
   }
   if (raw.userProfile && typeof raw.userProfile === "object") out.userProfile = raw.userProfile;
   out.currentDateOffsetDays = 0;
-  return out as PortfolioState;
+  return migratePortfolio(out as PortfolioState);
 }

@@ -23,6 +23,9 @@ import { OnboardingWizard } from "./components/OnboardingWizard";
 import { getPushState, subscribeToPush, unsubscribeFromPush } from "./lib/push";
 import { clearDeviceCopy, describeSummary, hasAnyData, parseBackup, summarizePortfolio } from "./lib/portfolioState";
 import { VersionHistory } from "./components/VersionHistory";
+import { EditInstrumentModal } from "./components/EditInstrumentModal";
+import { marginalRate, periodOn, rateScheduleOf } from "./lib/rates";
+import { toLocalYmd } from "./lib/dates";
 import { apiPost, refusalMessage } from "./lib/api";
 import {
   PiggyBank, PlusCircle, Zap, RotateCcw, Settings, X,
@@ -48,6 +51,7 @@ export default function App() {
     addInstrument,
     addCashAccount,
     updateInstrumentDetails,
+    removeInstrumentRatePeriod,
     setUserProfile,
     deleteInstrument,
     addTransaction,
@@ -189,44 +193,6 @@ export default function App() {
   const [newInstExcessRate, setNewInstExcessRate] = useState("");
   // Edit instrument modal
   const [editingInstId, setEditingInstId] = useState<string | null>(null);
-  const [editInstName, setEditInstName] = useState("");
-  const [editInstRate, setEditInstRate] = useState("");
-  const [editInstCap, setEditInstCap] = useState("");
-  const [editInstExcessRate, setEditInstExcessRate] = useState("");
-  const [editInstError, setEditInstError] = useState("");
-
-  const openEditInstrument = (inst: any) => {
-    setEditingInstId(inst.id);
-    setEditInstName(inst.name);
-    setEditInstRate(String(inst.annualRate ?? ""));
-    setEditInstCap(inst.balanceCap !== undefined ? String(inst.balanceCap) : "");
-    setEditInstExcessRate(inst.excessRate !== undefined ? String(inst.excessRate) : "");
-    setEditInstError("");
-  };
-
-  const saveEditInstrument = () => {
-    const rate = parseFloat(editInstRate);
-    if (!editInstName.trim()) return setEditInstError("Nombre requerido.");
-    if (isNaN(rate) || rate < 0 || rate > 100) return setEditInstError("Tasa debe ser 0-100%.");
-    const capRaw = editInstCap.trim();
-    const excessRaw = editInstExcessRate.trim();
-    const fields: { name: string; annualRate: number; balanceCap?: number | null; excessRate?: number | null } = {
-      name: editInstName.trim(),
-      annualRate: rate,
-    };
-    if (capRaw === "") {
-      fields.balanceCap = null; // clears tiered config
-    } else {
-      const cap = parseFloat(capRaw);
-      if (isNaN(cap) || cap <= 0) return setEditInstError("Límite inválido.");
-      fields.balanceCap = cap;
-      const ex = excessRaw === "" ? 0 : parseFloat(excessRaw);
-      if (isNaN(ex) || ex < 0 || ex > 100) return setEditInstError("Tasa del excedente debe ser 0-100%.");
-      fields.excessRate = ex;
-    }
-    updateInstrumentDetails(editingInstId!, fields);
-    setEditingInstId(null);
-  };
   const [optimizationToast, setOptimizationToast] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [importError, setImportError] = useState<string>("");
@@ -307,33 +273,48 @@ export default function App() {
   const totalBtcValuationMxn = totalBtc * btc.priceMxn;
   const netWorthMxn = (totalTasaDiariaMxn + totalBtcValuationMxn + totalCustomAssetsValuationMxn) - totalDeudaTdcMxn;
 
-  // Revolut surplus optimization — now respects the DESTINATION's balance cap so
-  // it never suggests overfilling a capped account (e.g. Nu Caja Turbo @ 25k).
-  const revolutInst = computedInstruments.find(
-    inst => inst.id === "inst-revolut" || inst.name.toLowerCase().includes("revolut")
-  );
+  // Account being edited (read live from state so the modal sees removed periods at once).
+  const editingInst = editingInstId ? state.instruments.find(i => i.id === editingInstId) : undefined;
 
-  // Compute available headroom for a target instrument (Infinity if no cap).
-  const headroom = (inst: any) =>
-    inst.balanceCap !== undefined && inst.balanceCap > 0
-      ? Math.max(0, inst.balanceCap - inst.currentBalance)
-      : Infinity;
+  // Surplus optimization: an account whose balance went past its best-paying
+  // tier (e.g. Revolut over $25,000, Nu Caja Turbo over its cap) has money
+  // earning a lower rate; suggest moving it where the next peso earns more.
+  // Works from each account's own rate tiers — no account names involved.
+  const todayYmd = toLocalYmd(simulatedDate);
+  const periodNow = (inst: any) => periodOn(rateScheduleOf(inst), todayYmd);
+  // Money that still fits in `inst` at its current (marginal) rate.
+  const headroom = (inst: any) => {
+    const p = periodNow(inst);
+    const tier = p.tiers.find(t => t.upTo === undefined || inst.currentBalance < t.upTo);
+    return tier && tier.upTo !== undefined ? Math.max(0, tier.upTo - inst.currentBalance) : Infinity;
+  };
+  const savingsAccounts = computedInstruments.filter(inst => !inst.isCash);
+  const surplusSources = savingsAccounts
+    .map(inst => {
+      const first = periodNow(inst).tiers[0];
+      const excess = first.upTo !== undefined && inst.currentBalance > first.upTo
+        ? Math.round((inst.currentBalance - first.upTo) * 100) / 100
+        : 0;
+      return { inst, excess, rateNow: marginalRate(periodNow(inst), inst.currentBalance) };
+    })
+    .filter(s => s.excess > 0 && s.rateNow < periodNow(s.inst).tiers[0].rate)
+    .sort((a, b) => b.excess - a.excess);
+  // Best destination for a source: another account whose next peso earns more, with room.
+  const bestTargetFor = (source: { inst: any; rateNow: number }) =>
+    savingsAccounts
+      .filter(inst => inst.id !== source.inst.id && marginalRate(periodNow(inst), inst.currentBalance) > source.rateNow && headroom(inst) > 1)
+      .sort((a, b) => marginalRate(periodNow(b), b.currentBalance) - marginalRate(periodNow(a), a.currentBalance))[0];
+  // First account with surplus that has somewhere better to go.
+  const surplusSource = surplusSources.find(s => bestTargetFor(s));
+  const revolutInst = surplusSource?.inst;
+  const surplusSourceRate = surplusSource?.rateNow ?? 0;
+  const preferredTargetInst = surplusSource ? bestTargetFor(surplusSource) : undefined;
+  const preferredTargetRate = preferredTargetInst ? marginalRate(periodNow(preferredTargetInst), preferredTargetInst.currentBalance) : 0;
 
-  // Pick the best destination: a non-Revolut instrument with rate > 7% that still
-  // has room. Prefer Nu Caja Turbo; otherwise the highest-rate one with headroom.
-  const candidateTargets = computedInstruments
-    .filter(inst => inst.id !== (revolutInst?.id || "") && (inst.annualRate || 0) > 7.0 && !inst.isCash && headroom(inst) > 1)
-    .sort((a, b) => (b.annualRate || 0) - (a.annualRate || 0));
-  const preferredTargetInst =
-    candidateTargets.find(inst => inst.id === "inst-nu-turbo" || inst.name.toLowerCase().includes("nu caja turbo")) ||
-    candidateTargets[0];
-
-  const rawRevolutExcess = revolutInst && revolutInst.currentBalance > 25000
-    ? Math.round((revolutInst.currentBalance - 25000) * 100) / 100
-    : 0;
+  const rawRevolutExcess = surplusSource?.excess ?? 0;
   // Only move what fits in the destination.
   const revolutExcess = preferredTargetInst
-    ? Math.min(rawRevolutExcess, headroom(preferredTargetInst))
+    ? Math.round(Math.min(rawRevolutExcess, headroom(preferredTargetInst)) * 100) / 100
     : 0;
   const showRevolutOptimization = !!(revolutInst && rawRevolutExcess > 0 && preferredTargetInst && revolutExcess > 1);
 
@@ -342,7 +323,7 @@ export default function App() {
     const formattedAmount = revolutExcess.toLocaleString("es-MX", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     const currentDateStr = `${simulatedDate.getFullYear()}-${String(simulatedDate.getMonth() + 1).padStart(2, "0")}-${String(simulatedDate.getDate()).padStart(2, "0")}`;
     addTransaction(revolutInst.id, "WITHDRAWAL", revolutExcess, `Optimización de Excedentes a ${preferredTargetInst.name}`, currentDateStr);
-    addTransaction(preferredTargetInst.id, "DEPOSIT", revolutExcess, "Recepción de excedente optimizado de Revolut", currentDateStr);
+    addTransaction(preferredTargetInst.id, "DEPOSIT", revolutExcess, `Recepción de excedente optimizado de ${revolutInst.name}`, currentDateStr);
     setOptimizationToast(`Excedente de $${formattedAmount} MXN transferido a ${preferredTargetInst.name}.`);
     setTimeout(() => setOptimizationToast(null), 5000);
   };
@@ -806,81 +787,15 @@ export default function App() {
       )}
 
       {/* Edit instrument modal */}
-      {editingInstId && (
-        <div
-          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-end sm:items-center justify-center sm:p-4"
-          onClick={() => setEditingInstId(null)}
-        >
-          <div
-            className="bg-[#0e1424] rounded-t-3xl sm:rounded-3xl border-t sm:border border-white/10 w-full max-w-md p-5 shadow-2xl animate-fade-in max-h-[88dvh] overflow-y-auto"
-            style={{ paddingBottom: "max(1.25rem, env(safe-area-inset-bottom))" }}
-            onClick={e => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between mb-4">
-              <div>
-                <span className="text-[10px] uppercase font-extrabold text-emerald-300 tracking-widest">Editar instrumento</span>
-                <h3 className="text-sm font-black text-white font-display">Nombre, tasa y límites</h3>
-              </div>
-              <button onClick={() => setEditingInstId(null)} className="text-slate-400 hover:text-white p-1">
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="space-y-3">
-              <div>
-                <label className="block text-[10px] text-slate-400 font-bold uppercase mb-1">Nombre</label>
-                <input
-                  type="text" value={editInstName}
-                  onChange={e => setEditInstName(e.target.value)}
-                  className="w-full text-sm border border-white/10 bg-[#080d19] text-white rounded-lg p-2.5 focus:outline-none focus:border-emerald-500"
-                />
-              </div>
-              <div>
-                <label className="block text-[10px] text-slate-400 font-bold uppercase mb-1">Tasa anual %</label>
-                <input
-                  type="number" step="0.01" value={editInstRate}
-                  onChange={e => setEditInstRate(e.target.value)}
-                  className="w-full text-sm border border-white/10 bg-[#080d19] text-white rounded-lg p-2.5 focus:outline-none focus:border-emerald-500 font-mono"
-                />
-              </div>
-              <div className="pt-1 border-t border-white/10">
-                <p className="text-[10px] uppercase font-bold text-indigo-300 tracking-widest mt-2 mb-1">Tasa escalonada (opcional)</p>
-                <p className="text-[10px] text-slate-500 mb-2 leading-snug">
-                  Ej. Nu Caja Turbo: límite $25,000 y excedente 0%. Deja el límite vacío para tasa única.
-                </p>
-                <div className="grid grid-cols-2 gap-2">
-                  <div>
-                    <label className="block text-[9px] text-slate-400 font-bold uppercase mb-1">Límite preferencial $</label>
-                    <input
-                      type="number" step="0.01" placeholder="ej. 25000" value={editInstCap}
-                      onChange={e => setEditInstCap(e.target.value)}
-                      className="w-full text-sm border border-white/10 bg-[#080d19] text-white rounded-lg p-2.5 focus:outline-none focus:border-indigo-500 font-mono"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[9px] text-slate-400 font-bold uppercase mb-1">Tasa excedente %</label>
-                    <input
-                      type="number" step="0.01" placeholder="ej. 0" value={editInstExcessRate}
-                      onChange={e => setEditInstExcessRate(e.target.value)}
-                      className="w-full text-sm border border-white/10 bg-[#080d19] text-white rounded-lg p-2.5 focus:outline-none focus:border-indigo-500 font-mono"
-                    />
-                  </div>
-                </div>
-              </div>
-
-              {editInstError && <p className="text-xs text-rose-400 font-bold">{editInstError}</p>}
-
-              <div className="flex gap-2 pt-1">
-                <button onClick={saveEditInstrument} className="flex-1 bg-emerald-500 hover:bg-emerald-400 active:bg-emerald-600 text-white font-bold text-sm py-2.5 rounded-lg shadow-md">
-                  Guardar cambios
-                </button>
-                <button onClick={() => setEditingInstId(null)} className="px-4 py-2.5 bg-white/5 border border-white/10 text-slate-300 hover:text-white text-sm font-bold rounded-lg">
-                  Cancelar
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
+      {editingInst && (
+        <EditInstrumentModal
+          key={editingInst.id}
+          instrument={editingInst}
+          today={toLocalYmd(simulatedDate)}
+          onSave={fields => updateInstrumentDetails(editingInst.id, fields)}
+          onRemovePeriod={from => removeInstrumentRatePeriod(editingInst.id, from)}
+          onClose={() => setEditingInstId(null)}
+        />
       )}
 
       {/* MAIN: scrollable content area */}
@@ -921,6 +836,8 @@ export default function App() {
             computedCreditCards={computedCreditCards}
             revolutExcess={revolutExcess}
             preferredTargetName={preferredTargetInst?.name}
+            surplusSourceName={revolutInst?.name}
+            surplusSourceRate={surplusSourceRate}
             onOptimizeRevolut={handleOptimizeRevolutSurplus}
             onNavigate={setActiveTab}
             totalInstruments={computedInstruments.length}
@@ -1048,7 +965,7 @@ export default function App() {
               </form>
             )}
 
-            {/* Revolut surplus banner */}
+            {/* Surplus banner (account past its best tier) */}
             {showRevolutOptimization && preferredTargetInst && (
               <div className="bg-gradient-to-r from-amber-500/10 via-indigo-500/5 to-indigo-500/10 border border-amber-500/30 rounded-2xl p-4">
                 <div className="flex items-center gap-1.5 mb-1">
@@ -1056,7 +973,7 @@ export default function App() {
                   <span className="text-[10px] uppercase font-bold tracking-widest text-amber-300 font-display">Optimización de excedente</span>
                 </div>
                 <p className="text-xs text-slate-300 leading-relaxed">
-                  Revolut tiene <strong className="text-white">${revolutExcess.toLocaleString("es-MX", { maximumFractionDigits: 0 })} MXN</strong> sobre el límite del 15%. Muévelos a <strong className="text-emerald-400">{preferredTargetInst.name} ({preferredTargetInst.annualRate}%)</strong>.
+                  {revolutInst?.name} tiene <strong className="text-white">${revolutExcess.toLocaleString("es-MX", { maximumFractionDigits: 0 })} MXN</strong> rindiendo solo {surplusSourceRate}%. Muévelos a <strong className="text-emerald-400">{preferredTargetInst.name} ({preferredTargetRate}%)</strong>.
                 </p>
                 <button
                   onClick={handleOptimizeRevolutSurplus}
@@ -1083,7 +1000,7 @@ export default function App() {
                     transactions={state.transactions}
                     onAddTransaction={addTransaction}
                     onDeleteInstrument={deleteInstrument}
-                    onEdit={inst.isCash || inst.id === "inst-revolut" || inst.name.toLowerCase().includes("revolut") ? undefined : () => openEditInstrument(inst)}
+                    onEdit={inst.isCash ? undefined : () => setEditingInstId(inst.id)}
                     simulatedDate={simulatedDate}
                   />
                 ))}

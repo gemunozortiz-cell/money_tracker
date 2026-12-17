@@ -6,7 +6,8 @@
 import React, { useState } from "react";
 import { PlusCircle, MinusCircle, Trash2, Calendar, TrendingUp, History, Wallet, Pencil } from "lucide-react";
 import { FinancialInstrument, Transaction } from "../types";
-import { todayLocalYmd } from "../lib/dates";
+import { todayLocalYmd, toLocalYmd } from "../lib/dates";
+import { periodOn, rateLabel, rateScheduleOf, tierLines } from "../lib/rates";
 
 interface InstrumentCardProps {
   key?: string;
@@ -32,6 +33,10 @@ export function InstrumentCard({ instrument, transactions, onAddTransaction, onD
 
   const filteredHistory = transactions.filter(t => t.instrumentId === instrument.id);
   const isCash = !!instrument.isCash;
+  // Rate in force on the (simulated) date, from the account's own rate history.
+  const ratePeriod = periodOn(rateScheduleOf(instrument), toLocalYmd(simulatedDate));
+  const isTiered = ratePeriod.tiers.length > 1;
+  const showRateDetails = isTiered || ratePeriod.dayCount === 360 || !!ratePeriod.withholdingRate;
 
   const handleDeposit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -111,10 +116,8 @@ export function InstrumentCard({ instrument, transactions, onAddTransaction, onD
         <div>
           <span className="text-[10px] text-slate-400 uppercase font-semibold block font-display">Tasa Anual</span>
           <div className="flex items-baseline gap-1" id={`rate-val-${instrument.id}`}>
-            <span className={`font-bold text-white font-display ${
-              instrument.name.toLowerCase().includes("revolut") ? "text-xs sm:text-sm" : "text-xl"
-            }`}>
-              {instrument.name.toLowerCase().includes("revolut") ? "15% / 7% / 4.5%" : `${instrument.annualRate}%`}
+            <span className={`font-bold text-white font-display ${isTiered ? "text-xs sm:text-sm" : "text-xl"}`}>
+              {rateLabel(ratePeriod)}
             </span>
             <span className="text-[9px] text-slate-400 font-medium font-sans">Compuesto</span>
           </div>
@@ -128,14 +131,17 @@ export function InstrumentCard({ instrument, transactions, onAddTransaction, onD
       </div>
       )}
 
-      {/* Revolut specific info card */}
-      {instrument.name.toLowerCase().includes("revolut") && (
+      {/* Tier / withholding details for accounts that have them */}
+      {!isCash && showRateDetails && (
         <div className="mb-4 bg-amber-500/5 border border-amber-500/10 text-[10px] text-amber-300 rounded-xl p-2.5 space-y-1">
-          <p className="font-semibold uppercase tracking-wider text-[9px]">Garantía de Rendimientos Revolut</p>
+          <p className="font-semibold uppercase tracking-wider text-[9px]">Tasas por tramo (cálculo ACT/{ratePeriod.dayCount})</p>
           <ul className="list-disc list-inside space-y-0.5 text-slate-300 text-[9.5px]">
-            <li>Hasta $25,000 MXN: <strong className="text-white">15.00% Anual</strong> (Cálculo ACT/360)</li>
-            <li>$25,000 – $1,000,000: <strong className="text-white">7.00% Anual</strong></li>
-            <li>Retención Fiscal ISR: <strong className="text-white">-0.90% Anual</strong> (Cálculo ACT/365)</li>
+            {tierLines(ratePeriod).map(line => (
+              <li key={line}>{line} anual</li>
+            ))}
+            {!!ratePeriod.withholdingRate && (
+              <li>Retención fiscal ISR: <strong className="text-white">-{ratePeriod.withholdingRate}% anual</strong> (cálculo ACT/365)</li>
+            )}
           </ul>
         </div>
       )}

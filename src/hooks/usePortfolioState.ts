@@ -6,6 +6,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { FinancialInstrument, InstrumentType, BitcoinPurchase, CustomAsset, CustomAssetPurchase, CreditCard, CreditCardExpense, Transaction, UserProfile, type ComputedCreditCard } from "../types";
 import { cardPaymentStatus } from "../lib/cardDates";
+import { accrueInstrument, legacyFieldsFor, periodOn, rateScheduleOf, withPeriod, type RatePeriod } from "../lib/rates";
 import { EMPTY_STATE, DEMO_STATE, loadCachedPortfolioState, type PortfolioState } from "../lib/portfolioState";
 import { useCloudSync } from "./useCloudSync";
 import { applyLivePrices, loadLivePrices, mergeLivePrices, saveLivePrices, type LivePrices } from "../lib/livePrices";
@@ -78,6 +79,8 @@ export function usePortfolioState(userId: string | null | undefined) {
 
   // INSTRUMENTS ACTIONS
   const addInstrument = (name: string, rate: number, initialBalance: number, balanceCap?: number, excessRate?: number) => {
+    const createdDate = todayLocalYmd();
+    const tiers = balanceCap !== undefined ? [{ upTo: balanceCap, rate }, { rate: excessRate ?? 0 }] : [{ rate }];
     const newInst: FinancialInstrument = {
       id: `inst-${Date.now()}`,
       name,
@@ -85,9 +88,10 @@ export function usePortfolioState(userId: string | null | undefined) {
       initialBalance,
       currentBalance: initialBalance,
       annualRate: rate,
-      createdDate: todayLocalYmd(),
+      createdDate,
       ...(balanceCap !== undefined ? { balanceCap } : {}),
-      ...(excessRate !== undefined ? { excessRate } : {})
+      ...(excessRate !== undefined ? { excessRate } : {}),
+      rateSchedule: [{ from: createdDate, tiers, dayCount: 365 }]
     };
     setState(prev => ({
       ...prev,
@@ -95,23 +99,42 @@ export function usePortfolioState(userId: string | null | undefined) {
     }));
   };
 
-  // Edit name, rate, balanceCap and excessRate of an existing instrument.
-  // Passing balanceCap as null clears the tiered config.
-  const updateInstrumentDetails = (
-    id: string,
-    fields: { name?: string; annualRate?: number; balanceCap?: number | null; excessRate?: number | null }
-  ) => {
+  // Edit an account's name and/or add a rate period. A new period applies from
+  // its `from` date onward: interest before that date keeps the old rate.
+  // (A period with the same start date as an existing one replaces it.)
+  const updateInstrumentDetails = (id: string, fields: { name?: string; period?: RatePeriod }) => {
     setState(prev => ({
       ...prev,
       instruments: prev.instruments.map(inst => {
         if (inst.id !== id) return inst;
         const next: FinancialInstrument = { ...inst };
         if (fields.name !== undefined) next.name = fields.name;
-        if (fields.annualRate !== undefined) next.annualRate = fields.annualRate;
-        if (fields.balanceCap === null) { delete next.balanceCap; delete next.excessRate; }
-        else if (fields.balanceCap !== undefined) next.balanceCap = fields.balanceCap;
-        if (fields.excessRate === null) delete next.excessRate;
-        else if (fields.excessRate !== undefined) next.excessRate = fields.excessRate;
+        if (fields.period) {
+          next.rateSchedule = withPeriod(rateScheduleOf(inst), fields.period);
+          // Keep the old single-value fields in step with today's rate (display, AI, older app versions).
+          const legacy = legacyFieldsFor(periodOn(next.rateSchedule, todayLocalYmd()));
+          next.annualRate = legacy.annualRate;
+          if (legacy.balanceCap === undefined) { delete next.balanceCap; delete next.excessRate; }
+          else { next.balanceCap = legacy.balanceCap; next.excessRate = legacy.excessRate; }
+        }
+        return next;
+      })
+    }));
+  };
+
+  // Remove one rate period (not the first one: an account always has a rate).
+  const removeInstrumentRatePeriod = (id: string, from: string) => {
+    setState(prev => ({
+      ...prev,
+      instruments: prev.instruments.map(inst => {
+        if (inst.id !== id) return inst;
+        const schedule = rateScheduleOf(inst);
+        if (schedule.length <= 1 || schedule[0].from === from) return inst;
+        const rateSchedule = schedule.filter(p => p.from !== from);
+        const legacy = legacyFieldsFor(periodOn(rateSchedule, todayLocalYmd()));
+        const next: FinancialInstrument = { ...inst, rateSchedule, annualRate: legacy.annualRate };
+        if (legacy.balanceCap === undefined) { delete next.balanceCap; delete next.excessRate; }
+        else { next.balanceCap = legacy.balanceCap; next.excessRate = legacy.excessRate; }
         return next;
       })
     }));
@@ -133,7 +156,8 @@ export function usePortfolioState(userId: string | null | undefined) {
       currentBalance: initialBalance,
       annualRate: 0,
       createdDate: todayLocalYmd(),
-      isCash: true
+      isCash: true,
+      rateSchedule: [{ from: todayLocalYmd(), tiers: [{ rate: 0 }], dayCount: 365 }]
     };
     setState(prev => ({
       ...prev,
@@ -419,121 +443,9 @@ export function usePortfolioState(userId: string | null | undefined) {
     return d;
   };
 
-  const calculateAccruedStateOfInstrument = (inst: FinancialInstrument, targetDate: Date) => {
-    const initDate = parseLocalDate(inst.createdDate);
-    initDate.setHours(0, 0, 0, 0); // Align initDate to midnight
-    const rate = inst.annualRate || 0;
-    const dailyRate = (rate / 100) / 365;
-
-    // Filter transactions chronologically for this instrument
-    const instTxs = [...state.transactions]
-      .filter(tx => tx.instrumentId === inst.id)
-      .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
-
-    // We start modeling day-by-day from the creation date up to the targetDate
-    let currentBalance = inst.initialBalance;
-    let totalInterestsEarned = 0;
-    
-    // Day tracker
-    const cursor = new Date(initDate);
-    // Align time to midnight
-    cursor.setHours(0, 0, 0, 0);
-    const end = new Date(targetDate);
-    end.setHours(0, 0, 0, 0);
-
-    if (cursor > end) {
-      return { currentBalance, totalInterestsEarned };
-    }
-
-    // Map txs by date for faster lookup [YYYY-MM-DD]: Array of txs
-    const txsByDate: { [key: string]: Transaction[] } = {};
-    instTxs.forEach(t => {
-      const dStr = t.date; // YYYY-MM-DD
-      if (!txsByDate[dStr]) txsByDate[dStr] = [];
-      txsByDate[dStr].push(t);
-    });
-
-    // Simulate each day sequentially
-    while (cursor <= end) {
-      // Format as LOCAL YYYY-MM-DD (NOT toISOString, which shifts to UTC and
-      // misaligns transaction matching by one day in negative-offset zones).
-      const cursorStr = `${cursor.getFullYear()}-${String(cursor.getMonth() + 1).padStart(2, "0")}-${String(cursor.getDate()).padStart(2, "0")}`;
-
-      // 1. Process any transactions made ON this day (before daily compounding handles at end of day)
-      const daysTxs = txsByDate[cursorStr] || [];
-      daysTxs.forEach(tx => {
-        if (tx.type === "DEPOSIT") {
-          currentBalance += tx.amount;
-        } else if (tx.type === "WITHDRAWAL") {
-          currentBalance -= tx.amount;
-          if (currentBalance < 0) currentBalance = 0; // Safeguard
-        }
-      });
-
-      // 2. Compute compound interest for today
-      let interestToday = 0;
-      const isInitialDay = cursor.getTime() === initDate.getTime();
-
-      if (!isInitialDay) {
-        if (inst.id === "inst-revolut" || inst.name.toLowerCase().includes("revolut")) {
-          // Revolut Tiered Rates:
-          // Hasta $25,000 -> 15.00% Anual (ACT/360)
-          // $25,000 a $1,000,000 -> 7.00% Anual (ACT/360)
-          // Excedente superior a $1,000,000 -> 4.50% Anual (ACT/360)
-          const tier1Limit = 25000;
-          const tier2Limit = 1000000;
-          const rate1 = 15;
-          const rate2 = 7;
-          const rate3 = 4.5;
-
-          let grossInterestDaily = 0;
-          if (currentBalance <= tier1Limit) {
-            grossInterestDaily = (currentBalance * (rate1 / 100)) / 360;
-          } else if (currentBalance <= tier2Limit) {
-            grossInterestDaily = ((tier1Limit * (rate1 / 100)) / 360) +
-                                 (((currentBalance - tier1Limit) * (rate2 / 100)) / 360);
-          } else {
-            grossInterestDaily = ((tier1Limit * (rate1 / 100)) / 360) +
-                                 (((tier2Limit - tier1Limit) * (rate2 / 100)) / 360) +
-                                 (((currentBalance - tier2Limit) * (rate3 / 100)) / 360);
-          }
-
-          // 0.90% annual withholding tax (Retención fiscal mexicano) on balance (ACT/365)
-          const dailyWithholding = (currentBalance * 0.009) / 365;
-
-          interestToday = grossInterestDaily - dailyWithholding;
-          if (interestToday < 0) interestToday = 0;
-        } else if (inst.balanceCap !== undefined && inst.balanceCap > 0) {
-          // Tiered: up to cap earns annualRate, excess earns excessRate.
-          const capped = Math.min(currentBalance, inst.balanceCap);
-          const excess = Math.max(0, currentBalance - inst.balanceCap);
-          const excessR = (inst.excessRate || 0) / 100 / 365;
-          interestToday = capped * dailyRate + excess * excessR;
-        } else {
-          interestToday = currentBalance * dailyRate;
-        }
-        currentBalance += interestToday;
-        totalInterestsEarned += interestToday;
-      }
-
-      // Round to cents at the end of each day, mirroring how real Mexican
-      // savings accounts (Nu, Revolut, SOFIPOs) capitalize daily. This makes
-      // the result deterministic and avoids float drift across renders.
-      currentBalance = Math.round(currentBalance * 100) / 100;
-
-      // Advance 1 day
-      cursor.setDate(cursor.getDate() + 1);
-    }
-
-    // Total interest = final balance minus initial principal minus net deposits,
-    // recomputed cleanly to avoid separate float accumulation drift.
-    totalInterestsEarned = Math.round(totalInterestsEarned * 100) / 100;
-
-    return {
-      currentBalance: Math.round(currentBalance * 100) / 100,
-      totalInterestsEarned: Math.round(totalInterestsEarned * 100) / 100
-    };
-  };
+  // Day-by-day balance of an account (lib/rates: rate history, exact cents).
+  const calculateAccruedStateOfInstrument = (inst: FinancialInstrument, targetDate: Date) =>
+    accrueInstrument(inst, state.transactions, targetDate);
 
   // Compile calculations to show current portfolio values
   const getComputedBalances = (simulatedTargetDate: Date) => {
@@ -729,6 +641,7 @@ export function usePortfolioState(userId: string | null | undefined) {
     addInstrument,
     addCashAccount,
     updateInstrumentDetails,
+    removeInstrumentRatePeriod,
     setUserProfile,
     deleteInstrument,
     addTransaction,
