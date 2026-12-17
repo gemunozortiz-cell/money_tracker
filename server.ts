@@ -11,6 +11,7 @@ import { GoogleGenAI } from "@google/genai";
 import webpush from "web-push";
 import { createClient } from "@supabase/supabase-js";
 import { createGuard, createIpLimiter, DAILY_LIMIT_MESSAGE, secretMatches } from "./server/guard";
+import { cardReminders, reminderSlot } from "./src/lib/cardReminders";
 
 dotenv.config();
 
@@ -966,6 +967,7 @@ Responde SOLO el id (ej. "restaurantes"), sin explicar. Si dudas, usa "otro".`;
   // Query params (all optional, secret still required):
   //   hour=N   pretend it's UTC hour N — for testing
   //   force=1  skip the "already sent today" guard — for testing
+  //   day=YYYY-MM-DD  check cards as if it were that Mexico day — for testing
   app.post("/api/push/send-reminders", async (req, res) => {
     if (!PUSH_ENABLED || !adminSupabase) return res.status(503).json({ error: "Push no configurado" });
     // The secret travels ONLY in a header (a ?secret= in the URL ends up in logs)
@@ -979,27 +981,27 @@ Responde SOLO el id (ej. "restaurantes"), sin explicar. Si dudas, usa "otro".`;
       const hourOverride = req.query.hour != null ? parseInt(String(req.query.hour), 10) : NaN;
       const currentUtcHour = Number.isInteger(hourOverride) ? hourOverride : now.getUTCHours();
       const force = req.query.force === "1";
-      const todayUtcYmd = now.toISOString().slice(0, 10);
+      // day=YYYY-MM-DD: pretend the reminder is for that Mexico day — for testing.
+      const dayOverride = typeof req.query.day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(req.query.day)
+        ? req.query.day
+        : null;
 
       const { data, error } = await adminSupabase
         .from("push_subscriptions")
         .select("endpoint, subscription, reminder_hour_utc, user_id, updated_at");
       if (error) throw error;
 
-      const subs = (data || []).filter((row: any) => {
-        // Hours since this user's reminder time (wraps correctly across midnight).
-        const elapsed = (currentUtcHour - (row.reminder_hour_utc ?? 3) + 24) % 24;
-        if (elapsed > REMINDER_WINDOW_HOURS) return false;
-        // Once per day: `updated_at` is bumped after each successful send.
-        if (!force && row.updated_at && String(row.updated_at).slice(0, 10) === todayUtcYmd) return false;
-        return true;
+      const subs = (data || []).flatMap((row: any) => {
+        // The slot this run belongs to: hours since this user's reminder time
+        // (wraps across midnight), its start, and the Mexico day it talks about.
+        const slot = reminderSlot(now, row.reminder_hour_utc ?? 3, currentUtcHour);
+        if (slot.elapsedHours > REMINDER_WINDOW_HOURS) return [];
+        // Once per slot (= once per day): `updated_at` is bumped after each
+        // successful send, so later runs inside the same window skip it.
+        const last = row.updated_at ? new Date(row.updated_at).getTime() : NaN;
+        if (!force && last >= slot.scheduledAt.getTime()) return [];
+        return [{ ...row, day: dayOverride ?? slot.day }];
       });
-
-      // Today's day-of-month in Mexico time — used for credit-card cutoff/payment reminders.
-      const todayDom = parseInt(
-        new Intl.DateTimeFormat("en-US", { timeZone: "America/Mexico_City", day: "numeric" }).format(new Date()),
-        10
-      );
 
       // Pull the portfolios of the users due right now so we can check their card dates.
       const userIds = [...new Set(subs.map((s: any) => s.user_id).filter(Boolean))];
@@ -1023,23 +1025,13 @@ Responde SOLO el id (ej. "restaurantes"), sin explicar. Si dudas, usa "otro".`;
           url: "/"
         }];
 
-        // ...plus a reminder for every card whose cutoff or payment date is today.
-        const cards = portfoliosByUser[row.user_id]?.creditCards || [];
-        for (const cc of cards) {
-          if (cc?.cutoffDay === todayDom) {
-            notifications.push({
-              title: "✂️ Corte de tarjeta hoy",
-              body: `Hoy corta ${cc.name || "tu tarjeta"}. Revisa cuánto gastaste este periodo.`,
-              url: "/"
-            });
-          }
-          if (cc?.paymentDueDay === todayDom) {
-            notifications.push({
-              title: "💳 Pago de tarjeta hoy",
-              body: `Hoy vence el pago de ${cc.name || "tu tarjeta"}. ¡Págalo para no generar intereses!`,
-              url: "/"
-            });
-          }
+        // ...plus card reminders: payment 3 days / 1 day before and on the day
+        // (only while something is owed), and cutoff the day before.
+        // Same date rule as the app screens (src/lib/cardDates).
+        try {
+          notifications.push(...cardReminders(portfoliosByUser[row.user_id], row.day));
+        } catch (err) {
+          console.error("cardReminders failed for a user:", err);
         }
 
         for (const n of notifications) {
@@ -1067,7 +1059,8 @@ Responde SOLO el id (ej. "restaurantes"), sin explicar. Si dudas, usa "otro".`;
           .update({ updated_at: new Date().toISOString() })
           .in("endpoint", notifiedEndpoints);
       }
-      return res.json({ ok: true, hour: currentUtcHour, candidates: subs.length, sent, cleaned: deadEndpoints.length });
+      const days = [...new Set(subs.map((s: any) => s.day))];
+      return res.json({ ok: true, hour: currentUtcHour, days, candidates: subs.length, sent, cleaned: deadEndpoints.length });
     } catch (e: any) {
       return res.status(500).json({ error: e?.message || "Error enviando recordatorios" });
     }
