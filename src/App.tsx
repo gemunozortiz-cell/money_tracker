@@ -441,7 +441,7 @@ export default function App() {
   };
 
   // FX fluctuation indicator vs. baseline (~17.5)
-  const usdFluc = ((fx.usdMxn - 17.5) / 17.5) * 100;
+  const usdFluc = fx.usdMxn > 0 ? ((fx.usdMxn - 17.5) / 17.5) * 100 : 0;
 
   // === RENDER ===
   return (
@@ -830,8 +830,10 @@ export default function App() {
             btcPriceMxn={btc.priceMxn}
             btcPriceUsd={btc.priceUsd}
             btcIsLive={btc.isLive}
+            btcSource={btc.loading && btc.source === "Sincronizando..." ? undefined : btc.source}
             usdMxn={fx.usdMxn}
             fxIsLive={fx.isLive}
+            fxSource={fx.loading && fx.source === "Sincronizando..." ? undefined : fx.source}
             simulatedDate={simulatedDate}
             computedCreditCards={computedCreditCards}
             revolutExcess={revolutExcess}
@@ -1067,7 +1069,7 @@ export default function App() {
               liveBtcPriceUsd={btc.priceUsd}
               liveBtcLoading={btc.loading}
               onRefreshLivePrice={btc.refresh}
-              liveBtcSource={btc.isLive ? btc.source : `${btc.source} (no en vivo)`}
+              liveBtcSource={btc.source}
             />
             <CustomInvestmentsTracker
               customAssets={computedCustomAssets}

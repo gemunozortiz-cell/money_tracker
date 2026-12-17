@@ -94,8 +94,23 @@ function cacheGet(key: string): any | null {
   }
   return entry.value;
 }
+// Keys include user-supplied symbols, so the cache must stay bounded.
+const MAX_CACHE_ENTRIES = 500;
+function cacheSweep() {
+  const now = Date.now();
+  for (const [k, e] of cache) if (now > e.expiresAt) cache.delete(k);
+}
 function cacheSet(key: string, value: any, ttlMs: number) {
+  cache.delete(key); // re-insert at the end (Map keeps insertion order)
   cache.set(key, { value, expiresAt: Date.now() + ttlMs });
+  if (cache.size > MAX_CACHE_ENTRIES) {
+    cacheSweep();
+    // Still too big: drop the oldest entries.
+    for (const k of cache.keys()) {
+      if (cache.size <= MAX_CACHE_ENTRIES) break;
+      cache.delete(k);
+    }
+  }
 }
 
 async function fetchWithTimeout(url: string, timeoutMs = 6000, init?: RequestInit) {
@@ -239,6 +254,7 @@ async function startServer() {
   setInterval(() => {
     ipLimiter.sweep();
     guard.sweep();
+    cacheSweep();
   }, 5 * 60_000).unref();
 
   // ============================================================
@@ -248,60 +264,82 @@ async function startServer() {
     const cached = cacheGet("btc-price");
     if (cached) return res.json(cached);
 
+    const remember = (payload: any) => {
+      cacheSet("btc-price", payload, 30_000);
+      cacheSet("btc-price-last", payload, 7 * 24 * 60 * 60_000);
+      return res.json(payload);
+    };
+    let lastError = "upstream-failed";
     try {
       const response = await fetchWithTimeout(
         "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=mxn,usd",
         5000
       );
-      if (response.ok) {
-        const data: any = await response.json();
-        if (data?.bitcoin?.mxn) {
-          const payload = {
-            price: data.bitcoin.mxn,
-            priceUsd: data.bitcoin.usd,
-            source: "coingecko",
-            isLive: true,
-            timestamp: new Date().toISOString()
-          };
-          cacheSet("btc-price", payload, 30_000);
-          cacheSet("btc-price-last", payload, 24 * 60 * 60_000);
-          return res.json(payload);
-        }
-      }
-      throw new Error("Invalid CoinGecko response");
-    } catch (error: any) {
-      const last = cacheGet("btc-price-last");
-      if (last) return res.json({ ...last, source: "cache-stale", isLive: false });
-      return res.json({
-        price: 1835000,
-        priceUsd: 104850,
-        source: "fallback",
-        isLive: false,
-        error: error?.message || "upstream-failed",
+      if (!response.ok) throw new Error(`CoinGecko ${response.status}`);
+      const data: any = await response.json();
+      if (!(data?.bitcoin?.mxn > 0)) throw new Error("Invalid CoinGecko response");
+      return remember({
+        price: data.bitcoin.mxn,
+        priceUsd: data.bitcoin.usd,
+        source: "coingecko",
+        isLive: true,
         timestamp: new Date().toISOString()
       });
+    } catch (error: any) {
+      lastError = error?.message || lastError;
     }
+    // Backup source: Yahoo (BTC-USD × USD/MXN).
+    try {
+      const [meta, fx] = await Promise.all([fetchYahooMeta("BTC-USD", 5000), getFx()]);
+      const usd = meta?.regularMarketPrice;
+      if (usd > 0 && fx?.usdMxn > 0) {
+        return remember({
+          price: Math.round(usd * fx.usdMxn * 100) / 100,
+          priceUsd: usd,
+          source: "yahoo",
+          isLive: true,
+          timestamp: new Date().toISOString()
+        });
+      }
+    } catch (error: any) {
+      lastError = error?.message || lastError;
+    }
+    const last = cacheGet("btc-price-last");
+    if (last) return res.json({ ...last, source: "cache-stale", isLive: false });
+    // No price at all: say so. Never invent one (the app keeps its own last known).
+    return res.json({
+      price: null,
+      priceUsd: null,
+      source: "unavailable",
+      isLive: false,
+      error: lastError,
+      timestamp: new Date().toISOString()
+    });
   });
 
   // ============================================================
-  // /api/fx-rate — real USD/MXN. exchangerate.host with er-api backup. No key.
+  // USD/MXN — exchangerate.host, er-api, Yahoo as backups. No key.
+  // Shared by /api/fx-rate and the stock endpoints (MXN conversion).
+  // Returns the live rate, the last known one (isLive: false), or null.
   // ============================================================
-  app.get("/api/fx-rate", async (_req, res) => {
+  async function getFx(): Promise<{ usdMxn: number; source: string; isLive: boolean; timestamp: string } | null> {
     const cached = cacheGet("fx-rate");
-    if (cached) return res.json(cached);
+    if (cached) return cached;
 
-    const sources = [
-      { url: "https://api.exchangerate.host/latest?base=USD&symbols=MXN", path: ["rates", "MXN"], name: "exchangerate.host" },
-      { url: "https://open.er-api.com/v6/latest/USD", path: ["rates", "MXN"], name: "open-er-api" },
+    const sources: Array<{ name: string; get: () => Promise<any> }> = [
+      { name: "exchangerate.host", get: async () => {
+        const r = await fetchWithTimeout("https://api.exchangerate.host/latest?base=USD&symbols=MXN", 5000);
+        return r.ok ? (await r.json() as any)?.rates?.MXN : null;
+      } },
+      { name: "open-er-api", get: async () => {
+        const r = await fetchWithTimeout("https://open.er-api.com/v6/latest/USD", 5000);
+        return r.ok ? (await r.json() as any)?.rates?.MXN : null;
+      } },
+      { name: "yahoo", get: async () => (await fetchYahooMeta("MXN=X", 5000))?.regularMarketPrice },
     ];
-
     for (const src of sources) {
       try {
-        const r = await fetchWithTimeout(src.url, 5000);
-        if (!r.ok) continue;
-        const data: any = await r.json();
-        let val: any = data;
-        for (const k of src.path) val = val?.[k];
+        const val = await src.get();
         if (typeof val === "number" && val > 5 && val < 100) {
           const payload = {
             usdMxn: Math.round(val * 10000) / 10000,
@@ -310,15 +348,20 @@ async function startServer() {
             timestamp: new Date().toISOString()
           };
           cacheSet("fx-rate", payload, 5 * 60_000);
-          cacheSet("fx-rate-last", payload, 24 * 60 * 60_000);
-          return res.json(payload);
+          cacheSet("fx-rate-last", payload, 7 * 24 * 60 * 60_000);
+          return payload;
         }
       } catch { /* try next */ }
     }
-
     const last = cacheGet("fx-rate-last");
-    if (last) return res.json({ ...last, source: "cache-stale", isLive: false });
-    return res.json({ usdMxn: 17.5, source: "fallback", isLive: false, timestamp: new Date().toISOString() });
+    return last ? { ...last, source: "cache-stale", isLive: false } : null;
+  }
+
+  // /api/fx-rate — real USD/MXN, or the last known one flagged as not live.
+  app.get("/api/fx-rate", async (_req, res) => {
+    const fx = await getFx();
+    if (fx) return res.json(fx);
+    return res.json({ usdMxn: null, source: "unavailable", isLive: false, timestamp: new Date().toISOString() });
   });
 
   // ============================================================
@@ -332,10 +375,11 @@ async function startServer() {
     const cached = cacheGet(cacheKey);
     if (cached) return res.json(cached);
 
-    let usdMxn = 17.5;
-    let fxLive = false;
-    const fx = cacheGet("fx-rate") || cacheGet("fx-rate-last");
-    if (fx?.usdMxn) { usdMxn = fx.usdMxn; fxLive = fx.isLive ?? false; }
+    // Real USD/MXN only; without one, USD prices go out without an MXN value
+    // (the app then keeps its last known MXN price instead of a made-up one).
+    const fx = await getFx();
+    const usdMxn: number | null = fx?.usdMxn ?? null;
+    const fxLive = fx?.isLive ?? false;
 
     try {
       // Use the chart endpoint per symbol (still works without auth, unlike /v7/finance/quote).
@@ -353,8 +397,8 @@ async function startServer() {
         return [{
           symbol: meta.symbol,
           name: meta.longName || meta.shortName || meta.symbol,
-          priceUsd: isMxnQuoted ? (usdMxn > 0 ? Math.round((priceUsd / usdMxn) * 100) / 100 : priceUsd) : priceUsd,
-          priceMxn: isMxnQuoted ? priceUsd : Math.round(priceUsd * usdMxn * 100) / 100,
+          priceUsd: isMxnQuoted ? (usdMxn ? Math.round((priceUsd / usdMxn) * 100) / 100 : null) : priceUsd,
+          priceMxn: isMxnQuoted ? priceUsd : (usdMxn ? Math.round(priceUsd * usdMxn * 100) / 100 : null),
           changePercent,
           currency: meta.currency || "USD",
           marketState: meta.marketState || "UNKNOWN"
@@ -463,10 +507,9 @@ async function startServer() {
     const cached = cacheGet(cacheKey);
     if (cached) return res.json(cached);
 
-    let usdMxn = 17.5;
-    let fxIsLive = false;
-    const fx = cacheGet("fx-rate") || cacheGet("fx-rate-last");
-    if (fx?.usdMxn) { usdMxn = fx.usdMxn; fxIsLive = fx.isLive ?? false; }
+    const fx = await getFx();
+    const usdMxn: number | null = fx?.usdMxn ?? null;
+    const fxIsLive = fx?.isLive ?? false;
 
     try {
       const meta = await fetchYahooMeta(symbol);
@@ -483,8 +526,8 @@ async function startServer() {
         symbol: meta.symbol || symbol,
         name: meta.longName || meta.shortName || symbol,
         type: QUOTE_TYPE_MAP[meta.instrumentType] || "Otro",
-        priceUsd: isMxnQuoted ? (priceUsd != null && usdMxn > 0 ? Math.round((priceUsd / usdMxn) * 100) / 100 : null) : priceUsd,
-        priceMxn: isMxnQuoted ? priceUsd : (priceUsd != null ? Math.round(priceUsd * usdMxn * 100) / 100 : null),
+        priceUsd: isMxnQuoted ? (priceUsd != null && usdMxn ? Math.round((priceUsd / usdMxn) * 100) / 100 : null) : priceUsd,
+        priceMxn: isMxnQuoted ? priceUsd : (priceUsd != null && usdMxn ? Math.round(priceUsd * usdMxn * 100) / 100 : null),
         exchange: meta.fullExchangeName || meta.exchangeName || null,
         currency: meta.currency || "USD",
         changePercent,

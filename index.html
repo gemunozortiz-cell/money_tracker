@@ -34,6 +34,17 @@
             console.warn("SW registration failed:", err);
           });
         });
+        // The app opened from the cache (server asleep) and a newer version
+        // arrived meanwhile: offer to load it.
+        navigator.serviceWorker.addEventListener("message", (e) => {
+          if (!e.data || e.data.type !== "app-update" || document.getElementById("app-update")) return;
+          const b = document.createElement("button");
+          b.id = "app-update";
+          b.textContent = "Hay una versión nueva · Actualizar";
+          b.style.cssText = "position:fixed;left:50%;transform:translateX(-50%);bottom:calc(84px + env(safe-area-inset-bottom));z-index:9999;padding:10px 16px;border-radius:999px;border:1px solid rgba(52,211,153,.4);background:#064e3b;color:#d1fae5;font:600 13px system-ui,sans-serif;box-shadow:0 8px 24px rgba(0,0,0,.4);cursor:pointer";
+          b.onclick = () => location.reload();
+          document.body.appendChild(b);
+        });
       }
     </script>
   </body>

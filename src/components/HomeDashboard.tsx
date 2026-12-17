@@ -23,8 +23,11 @@ interface HomeDashboardProps {
   btcPriceMxn: number;
   btcPriceUsd: number;
   btcIsLive: boolean;
+  /** Shown when the price isn't live, e.g. "Último conocido (17 dic, 10:51)". */
+  btcSource?: string;
   usdMxn: number;
   fxIsLive: boolean;
+  fxSource?: string;
   simulatedDate: Date;
   computedCreditCards: ComputedCreditCard[];
   revolutExcess: number;
@@ -45,7 +48,7 @@ export function HomeDashboard(props: HomeDashboardProps) {
   const {
     netWorthMxn, totalTasaDiariaMxn, totalInteresesGanadosMxn,
     totalBtcValuationMxn, totalCustomAssetsValuationMxn, totalDeudaTdcMxn,
-    btcPriceMxn, btcPriceUsd, btcIsLive, usdMxn, fxIsLive,
+    btcPriceMxn, btcPriceUsd, btcIsLive, btcSource, usdMxn, fxIsLive, fxSource,
     simulatedDate, computedCreditCards, revolutExcess, preferredTargetName, surplusSourceName, surplusSourceRate,
     onOptimizeRevolut, onNavigate, latestNewsTitle, latestNewsSource,
     totalInstruments, totalCardsCount, historicalSeries, historicalLoading
@@ -170,10 +173,12 @@ export function HomeDashboard(props: HomeDashboardProps) {
             <span className={`w-1.5 h-1.5 rounded-full ${btcIsLive ? "bg-emerald-400 animate-pulse" : "bg-slate-500"}`} />
           </div>
           <span className="text-lg font-black text-white font-mono block">
-            ${btcPriceMxn.toLocaleString("es-MX", { maximumFractionDigits: 0 })}
+            {btcPriceMxn > 0 ? `$${btcPriceMxn.toLocaleString("es-MX", { maximumFractionDigits: 0 })}` : "—"}
           </span>
-          <span className="text-[10px] text-slate-400 font-mono block">
-            ${btcPriceUsd.toLocaleString("en-US", { maximumFractionDigits: 0 })} USD
+          <span className={`text-[10px] font-mono block truncate ${btcIsLive || !btcSource ? "text-slate-400" : "text-amber-300/80"}`}>
+            {btcIsLive || !btcSource
+              ? `$${btcPriceUsd.toLocaleString("en-US", { maximumFractionDigits: 0 })} USD`
+              : btcSource}
           </span>
         </button>
 
@@ -189,10 +194,10 @@ export function HomeDashboard(props: HomeDashboardProps) {
             <span className={`w-1.5 h-1.5 rounded-full ${fxIsLive ? "bg-emerald-400 animate-pulse" : "bg-slate-500"}`} />
           </div>
           <span className="text-lg font-black text-white font-mono block">
-            ${usdMxn.toFixed(2)}
+            {usdMxn > 0 ? `$${usdMxn.toFixed(2)}` : "—"}
           </span>
-          <span className="text-[10px] text-slate-400 font-mono block">
-            {fxIsLive ? "Mercado interbancario" : "Sin conexión"}
+          <span className={`text-[10px] font-mono block truncate ${fxIsLive ? "text-slate-400" : "text-amber-300/80"}`}>
+            {fxIsLive ? "Mercado interbancario" : (fxSource || "Sin conexión")}
           </span>
         </button>
       </section>
