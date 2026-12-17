@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type { CardPaymentStatus } from "./lib/cardDates";
+
 export enum InstrumentType {
   DAILY_COMPOUND = "DAILY_COMPOUND",
   BITCOIN = "BITCOIN",
@@ -67,8 +69,15 @@ export interface CreditCard {
   paymentDueDay: number; // Day of the month (e.g., 25)
   currentBalance: number; // Dynamically computed from expenses
   manualBalance?: number; // Optional manual override of the balance
-  nextPeriodOffsetMonths?: number; // Shifts due date forward
+  /** "Ya lo pagué" mark: statements due on or before this YYYY-MM-DD count as paid. */
+  paidDueDate?: string;
+  /** Legacy (pre-v11): a manual month counter that pushed dates forward. No longer used
+   *  for any date; kept only so old saved data round-trips untouched. */
+  nextPeriodOffsetMonths?: number;
 }
+
+/** A card with the values the app derives from it (balance + payment status). */
+export type ComputedCreditCard = CreditCard & { payment: CardPaymentStatus };
 
 export interface UserProfile {
   goal?: string;                  // objetivo principal

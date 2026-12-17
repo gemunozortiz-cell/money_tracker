@@ -5,14 +5,15 @@
 
 import React, { useState, useRef, useEffect } from "react";
 import { CreditCard as CardIcon, Calendar, Trash2, Plus, AlertCircle, TrendingDown, ClipboardList, Tag, X, Loader2, FastForward, Pencil } from "lucide-react";
-import { CreditCard, CreditCardExpense } from "../types";
+import { ComputedCreditCard, CreditCardExpense } from "../types";
+import { shortDateLabel, type CardPaymentStatus } from "../lib/cardDates";
 import { EXPENSE_CATEGORIES, getCategory } from "../lib/categories";
 import { todayLocalYmd } from "../lib/dates";
 import { Portal } from "./Portal";
 import { apiPost } from "../lib/api";
 
 interface CreditCardsTrackerProps {
-  creditCards: CreditCard[];
+  creditCards: ComputedCreditCard[];
   cardExpenses: CreditCardExpense[];
   onAddCard: (name: string, limit: number, cutoff: number, due: number) => void;
   onDeleteCard: (id: string) => void;
@@ -21,7 +22,7 @@ interface CreditCardsTrackerProps {
   onSetExpenseCategory: (id: string, category: string) => void;
   onPayCard: (cardId: string, amountPaid: number) => void;
   onUpdateCardBalance: (cardId: string, customBalance: number) => void;
-  onUpdateCardPeriod: (cardId: string, offsetMonths: number) => void;
+  onSetCardPaidDueDate: (cardId: string, dueDate: string | null) => void;
   onUpdateCardDetails: (cardId: string, fields: { name?: string; creditLimit?: number; cutoffDay?: number; paymentDueDay?: number }) => void;
   simulatedDate: Date;
 }
@@ -36,7 +37,7 @@ export function CreditCardsTracker({
   onSetExpenseCategory,
   onPayCard,
   onUpdateCardBalance,
-  onUpdateCardPeriod,
+  onSetCardPaidDueDate,
   onUpdateCardDetails,
   simulatedDate
 }: CreditCardsTrackerProps) {
@@ -176,70 +177,51 @@ export function CreditCardsTracker({
     setActiveCardIdForExpense(null);
   };
 
-  // Helper: Evaluates how many days are left to pay based on the simulated current day
-  const getPaymentStatusAndTime = (cutoff: number, due: number, nextPeriodOffsetMonths: number = 0) => {
-    const todayDay = simulatedDate.getDate();
-    const todayMonth = simulatedDate.getMonth() + nextPeriodOffsetMonths;
-    const todayYear = simulatedDate.getFullYear();
-
-    // Work out when the next due date is.
-    // If cutoff < due (e.g. cut 5th, due 25th): Payment is in the same month
-    // If cutoff > due (e.g. cut 15th, due 5th of next month): Payment is in the following month
-    let targetMonth = todayMonth;
-    let targetYear = todayYear;
-
-    if (cutoff >= due) {
-      // Payment is in the next month relative to cutting
-      // Let's decide if cutoff has passed in this month
-      if (todayDay > cutoff) {
-        // Cutoff passed, payment due is in month + 2
-        targetMonth = todayMonth + 2;
-      } else {
-        // Cutoff has not passed yet, but after last cut, payment is in month + 1
-        targetMonth = todayMonth + 1;
-      }
-    } else {
-      // Payment same month as corte
-      if (todayDay > due) {
-        // Already passed due day, the next due date corresponds to next month
-        targetMonth = todayMonth + 1;
-      }
-    }
-
-    const dueDate = new Date(targetYear, targetMonth, due);
-    dueDate.setHours(0,0,0,0);
-    
-    // Days delta calculation
-    const simulatedMidnight = new Date(simulatedDate);
-    simulatedMidnight.setHours(0,0,0,0);
-    const diffTime = dueDate.getTime() - simulatedMidnight.getTime();
-    const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-
-    let colorClass = "bg-emerald-500/10 border-emerald-500/20 text-emerald-400";
-    let text = "Al corriente";
-
-    if (diffDays < 0) {
-      colorClass = "bg-red-500/15 border-red-500/30 text-red-300 animate-pulse";
-      text = `Vencida hace ${Math.abs(diffDays)} d`;
-    } else if (diffDays === 0) {
-      colorClass = "bg-rose-500 text-white animate-pulse font-black";
-      text = "¡Paga Hoy!";
-    } else if (diffDays < 5) {
-      colorClass = "bg-red-500/10 border-red-500/25 text-red-300 font-bold";
-      text = `Urgente: Quedan ${diffDays} días`;
-    } else if (diffDays <= 12) {
-      colorClass = "bg-amber-500/10 border-amber-550/20 text-amber-305 font-semibold";
-      text = `Quedan ${diffDays} días`;
-    } else {
-      colorClass = "bg-emerald-500/10 border-emerald-500/20 text-emerald-400";
-      text = `Quedan ${diffDays} días`;
-    }
-
+  // Badge for the card's payment status (computed once, in lib/cardDates).
+  const badgeFor = (p: CardPaymentStatus): { text: string; dot: string } => {
+    if (p.state === "overdue") return { text: "Vencida", dot: "bg-red-400 animate-ping" };
+    if (p.state === "paid") return { text: "Pagada ✓", dot: "bg-emerald-400" };
+    if (p.daysLeft === 0) return { text: "¡Paga hoy!", dot: "bg-red-400 animate-ping" };
     return {
-      daysLeft: diffDays,
-      statusLabel: text,
-      colorClass,
-      formattedDueDate: dueDate.toLocaleDateString("es-MX", { day: "numeric", month: "short" })
+      text: `Faltan ${p.daysLeft} d`,
+      dot: p.daysLeft < 5 ? "bg-red-400 animate-ping" : p.daysLeft <= 12 ? "bg-amber-400" : "bg-emerald-400"
+    };
+  };
+
+  const money = (n: number) => `$${n.toLocaleString("es-MX", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+  // Banner under the card: what (if anything) is owed, and by when.
+  const bannerFor = (p: CardPaymentStatus, markedByHand: boolean) => {
+    const date = shortDateLabel(p.dueDate);
+    if (p.state === "overdue") {
+      const late = -p.daysLeft;
+      return {
+        colorClass: "bg-red-500/15 border-red-500/30 text-red-300 animate-pulse",
+        title: `Venció el ${date} · faltan ${money(p.amountDue)}`,
+        detail: "Págalo cuanto antes para frenar intereses y recargos",
+        label: `Vencida hace ${late} d`
+      };
+    }
+    if (p.state === "due") {
+      const d = p.daysLeft;
+      return {
+        colorClass: d === 0
+          ? "bg-rose-500 text-white animate-pulse font-black"
+          : d < 5
+          ? "bg-red-500/10 border-red-500/25 text-red-300 font-bold"
+          : d <= 12
+          ? "bg-amber-500/10 border-amber-500/20 text-amber-300 font-semibold"
+          : "bg-emerald-500/10 border-emerald-500/20 text-emerald-400",
+        title: `Pagar antes del ${date} · faltan ${money(p.amountDue)}`,
+        detail: "Para no generar cargos ni intereses",
+        label: d === 0 ? "¡Paga hoy!" : d < 5 ? `Urgente: quedan ${d} días` : `Quedan ${d} días`
+      };
+    }
+    return {
+      colorClass: "bg-emerald-500/10 border-emerald-500/20 text-emerald-400",
+      title: `Corte pagado${markedByHand ? " (marcado a mano)" : ""}`,
+      detail: `Próximo corte ${shortDateLabel(p.nextCutoff)} · su pago vence el ${date}`,
+      label: "Al corriente"
     };
   };
 
@@ -342,7 +324,8 @@ export function CreditCardsTracker({
             const avaCredit = cc.creditLimit - cc.currentBalance;
             const usePercent = cc.creditLimit > 0 ? (cc.currentBalance / cc.creditLimit) * 100 : 0;
             const expensesList = cardExpenses.filter(e => e.cardId === cc.id);
-            const status = getPaymentStatusAndTime(cc.cutoffDay, cc.paymentDueDay, cc.nextPeriodOffsetMonths || 0);
+            const badge = badgeFor(cc.payment);
+            const banner = bannerFor(cc.payment, Boolean(cc.paidDueDate));
 
             return (
               <div key={cc.id} className="border border-white/10 rounded-2xl p-3 sm:p-4 flex flex-col justify-between bg-white/[0.01] hover:bg-white/[0.03] hover:border-indigo-500/25 transition-all shadow-sm" id={`card-block-${cc.id}`}>
@@ -354,10 +337,10 @@ export function CreditCardsTracker({
                   {/* Top line banner */}
                   <div className="flex justify-between items-start gap-1 relative z-10">
                     <div className="flex items-center gap-1.5 flex-wrap max-w-[85%]">
-                      <span className={`w-2 h-2 rounded-full block ${status.daysLeft < 5 ? "bg-red-400 animate-ping" : status.daysLeft <= 12 ? "bg-amber-400" : "bg-emerald-400"}`} />
+                      <span className={`w-2 h-2 rounded-full block ${badge.dot}`} />
                       <span className="text-xs font-bold tracking-widest uppercase font-display">{cc.name}</span>
                       <span className="text-[9px] font-black px-1.5 py-0.5 rounded bg-white/15 text-white whitespace-nowrap">
-                        {status.daysLeft < 0 ? "Vencida" : status.daysLeft === 0 ? "¡Hoy!" : `Faltan ${status.daysLeft} d`}
+                        {badge.text}
                       </span>
                     </div>
                     <div className="flex items-center gap-1 ml-auto flex-shrink-0">
@@ -415,11 +398,6 @@ export function CreditCardsTracker({
                           Manual
                         </span>
                       )}
-                      {(cc.nextPeriodOffsetMonths || 0) > 0 && (
-                        <span className="text-[8px] bg-emerald-500/30 text-emerald-200 border border-emerald-500/10 px-1 py-0.5 rounded uppercase font-bold tracking-wider">
-                          Per. +{cc.nextPeriodOffsetMonths}
-                        </span>
-                      )}
                     </div>
                   </div>
 
@@ -442,12 +420,14 @@ export function CreditCardsTracker({
                   {/* Bottom dates panel */}
                   <div className="grid grid-cols-2 gap-2 text-[9px] border-t border-white/10 pt-2 text-indigo-150 mt-1">
                     <div>
-                      <span className="block opacity-65 uppercase font-medium">Día de Corte</span>
-                      <span className="font-bold">{cc.cutoffDay} de cada mes</span>
+                      <span className="block opacity-65 uppercase font-medium">Próximo corte</span>
+                      <span className="font-bold">{shortDateLabel(cc.payment.nextCutoff)}</span>
+                      <span className="opacity-60"> · día {cc.cutoffDay}</span>
                     </div>
                     <div className="text-right">
-                      <span className="block opacity-65 uppercase font-medium">Límite de Pago</span>
-                      <span className="font-bold">{cc.paymentDueDay} de cada mes</span>
+                      <span className="block opacity-65 uppercase font-medium">Límite de pago</span>
+                      <span className="font-bold">{shortDateLabel(cc.payment.dueDate)}</span>
+                      <span className="opacity-60"> · día {cc.paymentDueDay}</span>
                     </div>
                   </div>
                 </div>
@@ -474,31 +454,28 @@ export function CreditCardsTracker({
                   >
                     Ajustar Saldo
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => onUpdateCardPeriod(cc.id, (cc.nextPeriodOffsetMonths || 0) + 1)}
-                    className="flex items-center gap-1 text-[10px] font-bold py-1.5 px-2.5 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border border-amber-500/25 cursor-pointer transition-colors"
-                    title="El período actual ya está pagado, mover la fecha de pago al siguiente ciclo (no toca tu saldo actual)"
-                  >
-                    <FastForward className="w-3 h-3" />
-                    Período pagado
-                  </button>
-                  {(cc.nextPeriodOffsetMonths || 0) > 0 && (
+                  {cc.payment.state !== "paid" && (
                     <button
                       type="button"
-                      onClick={() => onUpdateCardPeriod(cc.id, 0)}
-                      className="text-[9px] font-bold py-1.5 px-2 rounded-lg bg-white/5 hover:bg-white/15 text-slate-350 border border-white/10 cursor-pointer transition-colors"
-                      title="Reiniciar periodo a actual"
+                      onClick={() => onSetCardPaidDueDate(cc.id, cc.payment.dueDate)}
+                      className="flex items-center gap-1 text-[10px] font-bold py-1.5 px-2.5 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border border-amber-500/25 cursor-pointer transition-colors"
+                      title="Ya pagaste este corte fuera de la app: márcalo como pagado (no cambia tu saldo)"
                     >
-                      Restablecer
+                      <FastForward className="w-3 h-3" />
+                      Ya lo pagué
+                    </button>
+                  )}
+                  {cc.paidDueDate && (
+                    <button
+                      type="button"
+                      onClick={() => onSetCardPaidDueDate(cc.id, null)}
+                      className="text-[9px] font-bold py-1.5 px-2 rounded-lg bg-white/5 hover:bg-white/15 text-slate-350 border border-white/10 cursor-pointer transition-colors"
+                      title={`Quitar la marca de pagado (hasta el pago del ${shortDateLabel(cc.paidDueDate)})`}
+                    >
+                      Quitar marca
                     </button>
                   )}
                 </div>
-                {(cc.nextPeriodOffsetMonths || 0) > 0 && (
-                  <p className="mt-2 text-[10px] text-amber-300/90 leading-snug">
-                    📅 Adelantado <strong>{cc.nextPeriodOffsetMonths}</strong> ciclo{cc.nextPeriodOffsetMonths === 1 ? "" : "s"}. Próximo pago se calcula desde ahí.
-                  </p>
-                )}
 
                 {/* Form to Register Payment */}
                 {activeCardIdForPayment === cc.id && (
@@ -595,16 +572,16 @@ export function CreditCardsTracker({
                 )}
 
                 {/* Scheduling alert banner */}
-                <div className={`mt-4 p-3 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${status.colorClass}`} id={`payment-alert-${cc.id}`}>
+                <div className={`mt-4 p-3 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${banner.colorClass}`} id={`payment-alert-${cc.id}`}>
                   <div className="flex items-start gap-2.5 max-w-full">
                     <AlertCircle className="w-4 h-4 flex-shrink-0 mt-0.5" />
                     <div className="text-xs min-w-0">
-                      <span className="font-bold block">Pagar antes del: {status.formattedDueDate}</span>
-                      <span className="text-[10px] block opacity-90 leading-tight">Para no generar cargos ni intereses</span>
+                      <span className="font-bold block">{banner.title}</span>
+                      <span className="text-[10px] block opacity-90 leading-tight">{banner.detail}</span>
                     </div>
                   </div>
                   <span className="text-xs sm:text-[11px] font-black uppercase px-2.5 py-1 rounded bg-white/15 border border-white/20 whitespace-nowrap shadow-xs text-center inline-block w-full sm:w-auto">
-                    {status.statusLabel}
+                    {banner.label}
                   </span>
                 </div>
 

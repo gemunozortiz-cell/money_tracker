@@ -4,11 +4,12 @@
  */
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { FinancialInstrument, InstrumentType, BitcoinPurchase, CustomAsset, CustomAssetPurchase, CreditCard, CreditCardExpense, Transaction, UserProfile } from "../types";
+import { FinancialInstrument, InstrumentType, BitcoinPurchase, CustomAsset, CustomAssetPurchase, CreditCard, CreditCardExpense, Transaction, UserProfile, type ComputedCreditCard } from "../types";
+import { cardPaymentStatus } from "../lib/cardDates";
 import { EMPTY_STATE, DEMO_STATE, loadCachedPortfolioState, type PortfolioState } from "../lib/portfolioState";
 import { useCloudSync } from "./useCloudSync";
 import { applyLivePrices, loadLivePrices, mergeLivePrices, saveLivePrices, type LivePrices } from "../lib/livePrices";
-import { todayLocalYmd } from "../lib/dates";
+import { todayLocalYmd, toLocalYmd } from "../lib/dates";
 
 export type { SyncStatus, PortfolioVersion } from "./useCloudSync";
 export type { PortfolioState } from "../lib/portfolioState";
@@ -292,10 +293,11 @@ export function usePortfolioState(userId: string | null | undefined) {
         ...prev,
         creditCards: prev.creditCards.map(cc => {
           if (cc.id === cardId) {
+            // No date bookkeeping here: whether the period is paid is derived
+            // from the balance (lib/cardDates), so a partial payment stays "faltan $X".
             return {
               ...cc,
-              manualBalance: remainingBalance,
-              nextPeriodOffsetMonths: (cc.nextPeriodOffsetMonths || 0) + 1
+              manualBalance: remainingBalance
             };
           }
           return cc;
@@ -330,17 +332,15 @@ export function usePortfolioState(userId: string | null | undefined) {
     }));
   };
 
-  const updateCreditCardPeriod = (cardId: string, offsetMonths: number) => {
+  // "Ya lo pagué": mark every statement due on or before `dueDate` as paid
+  // (for payments made outside the app). `null` removes the mark.
+  const setCardPaidDueDate = (cardId: string, dueDate: string | null) => {
     setState(prev => ({
       ...prev,
       creditCards: prev.creditCards.map(cc => {
-        if (cc.id === cardId) {
-          return {
-            ...cc,
-            nextPeriodOffsetMonths: offsetMonths
-          };
-        }
-        return cc;
+        if (cc.id !== cardId) return cc;
+        const { paidDueDate: _old, ...rest } = cc;
+        return dueDate ? { ...rest, paidDueDate: dueDate } : rest;
       })
     }));
   };
@@ -579,13 +579,17 @@ export function usePortfolioState(userId: string | null | undefined) {
     const totalCustomAssetsInvestedMxn = computedCustomAssets.reduce((acc, asset) => acc + asset.totalInvestedMxn, 0);
 
     // 3. Credit cards totals
-    const computedCreditCards = state.creditCards.map(cc => {
+    const todayYmd = toLocalYmd(simulatedTargetDate);
+    const computedCreditCards: ComputedCreditCard[] = state.creditCards.map(cc => {
       // Filter expenses corresponding to this card
       const expenses = state.cardExpenses.filter(ex => ex.cardId === cc.id);
       const usedBalance = cc.manualBalance !== undefined ? cc.manualBalance : expenses.reduce((acc, ex) => acc + ex.amount, 0);
+      const currentBalance = Math.round(usedBalance * 100) / 100;
       return {
         ...cc,
-        currentBalance: Math.round(usedBalance * 100) / 100
+        currentBalance,
+        // The ONE payment status every screen shows (see lib/cardDates).
+        payment: cardPaymentStatus(cc, currentBalance, expenses, todayYmd)
       };
     });
 
@@ -743,7 +747,7 @@ export function usePortfolioState(userId: string | null | undefined) {
     applyCategoryBatch,
     payCreditCard,
     updateCreditCardBalance,
-    updateCreditCardPeriod,
+    setCardPaidDueDate,
     updateCreditCardDetails,
     // Sync info
     syncStatus,

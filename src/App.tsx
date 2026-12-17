@@ -61,7 +61,7 @@ export default function App() {
     applyCategoryBatch,
     payCreditCard,
     updateCreditCardBalance,
-    updateCreditCardPeriod,
+    setCardPaidDueDate,
     updateCreditCardDetails,
     addCustomAsset,
     deleteCustomAsset,
@@ -357,15 +357,10 @@ export default function App() {
 
   // Count cards with debt nearing due date (for tab badge)
   const debtAlertCount = useMemo(() => {
-    return computedCreditCards.filter(card => {
-      if (card.currentBalance <= 0) return false;
-      const offset = card.nextPeriodOffsetMonths || 0;
-      const d = new Date(simulatedDate.getFullYear(), simulatedDate.getMonth() + offset, card.paymentDueDay);
-      if (d < simulatedDate) d.setMonth(d.getMonth() + 1);
-      const days = Math.ceil((d.getTime() - simulatedDate.getTime()) / (1000 * 60 * 60 * 24));
-      return days <= 7 && days >= 0;
-    }).length;
-  }, [computedCreditCards, simulatedDate]);
+    return computedCreditCards.filter(({ payment }) =>
+      payment.state === "overdue" || (payment.state === "due" && payment.daysLeft <= 7)
+    ).length;
+  }, [computedCreditCards]);
 
   // Compile state for AI
   const compiledPortfolioStateForAI = {
@@ -1131,7 +1126,7 @@ export default function App() {
               onSetExpenseCategory={setCardExpenseCategory}
               onPayCard={payCreditCard}
               onUpdateCardBalance={updateCreditCardBalance}
-              onUpdateCardPeriod={updateCreditCardPeriod}
+              onSetCardPaidDueDate={setCardPaidDueDate}
               onUpdateCardDetails={updateCreditCardDetails}
               simulatedDate={simulatedDate}
             />

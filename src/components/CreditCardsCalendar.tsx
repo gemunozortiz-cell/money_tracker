@@ -7,6 +7,7 @@ import { useMemo, useState } from "react";
 import { ChevronLeft, ChevronRight, Calendar as CalendarIcon, Scissors, DollarSign, X } from "lucide-react";
 import { CreditCard } from "../types";
 import { Portal } from "./Portal";
+import { clampedYmd } from "../lib/cardDates";
 
 interface CreditCardsCalendarProps {
   creditCards: (CreditCard & { currentBalance: number })[];
@@ -30,9 +31,9 @@ interface DayEvent {
   colorIdx: number;
 }
 
+// Same rule as everywhere else (lib/cardDates): day 29–31 → the month's last day.
 function clampToDaysInMonth(day: number, year: number, month: number): number {
-  const lastDay = new Date(year, month + 1, 0).getDate();
-  return Math.min(day, lastDay);
+  return Number(clampedYmd(year, month, day).slice(8));
 }
 
 export function CreditCardsCalendar({ creditCards, simulatedDate }: CreditCardsCalendarProps) {

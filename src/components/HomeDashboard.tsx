@@ -10,6 +10,8 @@ import {
 } from "lucide-react";
 import { TabId } from "./BottomTabBar";
 import { PortfolioHistoryChart, HistoryPoint } from "./PortfolioHistoryChart";
+import type { ComputedCreditCard } from "../types";
+import { shortDateLabel } from "../lib/cardDates";
 
 interface HomeDashboardProps {
   netWorthMxn: number;
@@ -24,7 +26,7 @@ interface HomeDashboardProps {
   usdMxn: number;
   fxIsLive: boolean;
   simulatedDate: Date;
-  computedCreditCards: any[];
+  computedCreditCards: ComputedCreditCard[];
   revolutExcess: number;
   preferredTargetName?: string;
   onOptimizeRevolut: () => void;
@@ -35,19 +37,6 @@ interface HomeDashboardProps {
   totalCardsCount: number;
   historicalSeries: HistoryPoint[];
   historicalLoading: boolean;
-}
-
-function daysBetween(from: Date, to: Date) {
-  const ms = to.getTime() - from.getTime();
-  return Math.ceil(ms / (1000 * 60 * 60 * 24));
-}
-
-// Returns next due date for the card based on its day-of-month + offset
-function nextDueDate(card: any, today: Date): Date {
-  const offset = card.nextPeriodOffsetMonths || 0;
-  const d = new Date(today.getFullYear(), today.getMonth() + offset, card.paymentDueDay);
-  if (d < today) d.setMonth(d.getMonth() + 1);
-  return d;
 }
 
 export function HomeDashboard(props: HomeDashboardProps) {
@@ -64,21 +53,30 @@ export function HomeDashboard(props: HomeDashboardProps) {
   const alerts = useMemo(() => {
     const list: { id: string; severity: "high" | "medium" | "info"; icon: any; title: string; body: string; action?: { label: string; tab: TabId } }[] = [];
 
-    // Cards near due date
+    // Cards with a statement still to pay (same status as the Tarjetas screen)
     computedCreditCards.forEach(card => {
-      if (card.currentBalance > 0) {
-        const due = nextDueDate(card, simulatedDate);
-        const days = daysBetween(simulatedDate, due);
-        if (days <= 7 && days >= 0) {
-          list.push({
-            id: `card-due-${card.id}`,
-            severity: days <= 3 ? "high" : "medium",
-            icon: CreditCard,
-            title: `${card.name} vence en ${days} día${days === 1 ? "" : "s"}`,
-            body: `Saldo $${card.currentBalance.toLocaleString("es-MX", { minimumFractionDigits: 2 })} MXN. Págala completa para no generar intereses (CAT >70%).`,
-            action: { label: "Ver tarjeta", tab: "tarjetas" }
-          });
-        }
+      const { payment } = card;
+      const owed = `$${payment.amountDue.toLocaleString("es-MX", { minimumFractionDigits: 2 })} MXN`;
+      if (payment.state === "overdue") {
+        const late = -payment.daysLeft;
+        list.push({
+          id: `card-due-${card.id}`,
+          severity: "high",
+          icon: CreditCard,
+          title: `${card.name} venció hace ${late} día${late === 1 ? "" : "s"}`,
+          body: `Faltan ${owed} del pago del ${shortDateLabel(payment.dueDate)}. Págalo cuanto antes para frenar intereses.`,
+          action: { label: "Ver tarjeta", tab: "tarjetas" }
+        });
+      } else if (payment.state === "due" && payment.daysLeft <= 7) {
+        const days = payment.daysLeft;
+        list.push({
+          id: `card-due-${card.id}`,
+          severity: days <= 3 ? "high" : "medium",
+          icon: CreditCard,
+          title: days === 0 ? `${card.name}: paga hoy` : `${card.name} vence en ${days} día${days === 1 ? "" : "s"}`,
+          body: `Faltan ${owed} para el pago del ${shortDateLabel(payment.dueDate)}. Págalo completo para no generar intereses (CAT >70%).`,
+          action: { label: "Ver tarjeta", tab: "tarjetas" }
+        });
       }
     });
 
